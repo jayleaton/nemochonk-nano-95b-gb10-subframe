@@ -1,0 +1,11 @@
+[chip]
+sku = "NVIDIA GB10 (DGX Spark, SM121a)"
+memory_gib = 128
+unified = true
+
+[memory]
+floor_gib = 8
+
+[nvme]
+capacity_gib = 2048
+ram_cache_gib = 0

@@ -1,0 +1,19 @@
+[project]
+name = "nemochonk-nano-subframe"
+language = "zig"
+backend = "cuda"
+
+[core]
+library = "./libnemochonk_nano_subframe.so"
+model = "../models/NemoChonk-Nano-95B-A7B-Preview"
+model_name = "nemochonk-nano-95b-a7b-subframe"
+device = 0
+spec_mode = "off"
+drafter = "none"
+
+[serve]
+host = "127.0.0.1"
+port = 8080
+max_batch_size = 8
+max_context_tokens = 32768
+allow_reload = false
