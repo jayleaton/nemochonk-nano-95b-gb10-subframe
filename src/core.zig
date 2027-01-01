@@ -159,6 +159,7 @@ const CoreState = struct {
     moe_topk_ids: ?[*]i32 = null,
     moe_topk_weights: ?[*]f32 = null,
     moe_latent_in: ?[*]u16 = null,
+    moe_latent_in_fp16: ?[*]u8 = null,
     moe_inter: ?[*]u16 = null,
     moe_accum_f32: ?[*]f32 = null,
     moe_latent_o: ?[*]u16 = null,
@@ -174,6 +175,7 @@ const CoreState = struct {
     moe_assign_bf16: ?[*]u16 = null,
     moe_inter_fp8: ?[*]u8 = null,
     moe_inter_scale: ?[*]u8 = null,
+    moe_inter_bf16: ?[*]u8 = null,
     moe_quant_latent: ?[*]u8 = null,
     moe_quant_latent_scale: ?[*]u8 = null,
     moe_tile_offsets: ?[*]u32 = null,
@@ -358,8 +360,9 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_topk_ids = try allocScratchTyped(state, i32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_topk_weights = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_latent_in = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
+    state.moe_latent_in_fp16 = try allocScratchTyped(state, u8, @as(usize, T) * config.MOE_LATENT_DIM * 2);
     state.moe_inter = try allocScratchTyped(state, u16, @as(usize, config.MAX_SLOW_ROWS) * config.MOE_TOPK * config.MOE_EXPERT_HIDDEN * 2);
-    state.moe_accum_f32 = try allocScratchTyped(state, f32, @as(usize, config.MAX_SLOW_ROWS) * config.MOE_LATENT_DIM * 4);
+    state.moe_accum_f32 = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_LATENT_DIM * 4);
     state.moe_latent_o = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
     state.moe_latent_n = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
     state.moe_group_counts = try allocScratchTyped(state, u32, config.MOE_EXPERTS * 4);
@@ -369,10 +372,8 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_group_token = try allocScratchTyped(state, u32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_group_slot = try allocScratchTyped(state, u32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_group_weight = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * 4);
-    state.moe_assign_out = try allocScratchTyped(state, f32, @as(usize, config.MAX_SLOW_ROWS) * config.MOE_TOPK * config.MOE_LATENT_DIM * 4);
-    state.moe_assign_bf16 = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_TOPK * config.MOE_LATENT_DIM * 2);
-    state.moe_inter_fp8 = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * config.MOE_EXPERT_HIDDEN);
-    state.moe_inter_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * (config.MOE_EXPERT_HIDDEN / 32));
+    state.moe_assign_out = try allocScratchTyped(state, f32, @as(usize, config.MAX_MOE_ASSIGN) * config.MOE_LATENT_DIM * 4);
+    state.moe_inter_bf16 = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * config.MOE_EXPERT_HIDDEN * 2);
     state.moe_quant_latent = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.MOE_LATENT_DIM);
     state.moe_quant_latent_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.MOE_LATENT_DIM / 32));
     state.moe_tile_offsets = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
@@ -1465,7 +1466,7 @@ fn forwardBatchFastCore(
                 config.DSA_NORM_EPS,
                 state.stream,
             );
-            if (bi == 0) quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
+            quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
             try ltCheck(cuda.nc_lt_mxfp8_bf16(
                 lt,
                 @ptrCast(state.act_fp8.?),
@@ -1686,6 +1687,7 @@ fn forwardBatchFastCore(
                     state.stream,
                 );
             } else {
+                profMark(state, P_OTHER, 0);
                 try ltCheck(cuda.nc_lt_mxfp8_bf16(
                     lt,
                     @ptrCast(state.act_fp8.?),
@@ -1720,6 +1722,7 @@ fn forwardBatchFastCore(
                     @intCast(config.MOE_SHARED_HIDDEN),
                     state.stream,
                 ));
+                profMark(state, P_MOE_SHARED, 3);
                 try ltCheck(cuda.nc_lt_bf16_f32(
                     lt,
                     @ptrCast(state.normed_b.?),
@@ -1742,6 +1745,7 @@ fn forwardBatchFastCore(
                     0,
                     state.stream,
                 );
+                profMark(state, P_MOE_ROUTER, 2);
                 try ltCheck(cuda.nc_lt_bf16_bf16(
                     lt,
                     @ptrCast(state.normed_b.?),
@@ -1753,11 +1757,11 @@ fn forwardBatchFastCore(
                     state.stream,
                 ));
                 const total_assign: u32 = total_rows * config.MOE_TOPK;
-                const bm: u32 = if (use_prefill) 192 else 96;
+                const bm: u32 = 96;
                 const bn: u32 = 128;
                 const n_tiles_w1: u32 = (config.MOE_EXPERT_HIDDEN + bn - 1) / bn;
                 const n_tiles_w2: u32 = (config.MOE_LATENT_DIM + bn - 1) / bn;
-                const n_tiles_w1_work: u32 = if (use_prefill) n_tiles_w1 / 16 else n_tiles_w1;
+                const n_tiles_w1_work: u32 = n_tiles_w1 / 16;
                 cuda.nc_moe_count_prefix_worklist(
                     @ptrCast(state.moe_topk_ids.?),
                     @ptrCast(state.moe_group_offsets.?),
@@ -1773,97 +1777,65 @@ fn forwardBatchFastCore(
                     state.stream,
                 );
                 cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
-                cuda.nc_quantize_bf16_to_mxfp4(
+                profMark(state, P_MOE_DISPATCH, 1);
+                cuda.nc_moe_w1_w4a16(
                     @ptrCast(state.moe_latent_in.?),
-                    @ptrCast(state.moe_quant_latent.?),
-                    @ptrCast(state.moe_quant_latent_scale.?),
+                    @ptrCast(state.moe_group_token.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(blk.moe.experts.w1_data.?),
+                    @ptrCast(blk.moe.experts.w1_scale.?),
+                    @ptrCast(state.moe_inter_bf16.?),
+                    @ptrCast(state.moe_tile_offsets.?),
+                    @ptrCast(state.moe_counter.?),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(n_tiles_w1),
+                    config.CLAMP_SCALE,
+                    state.stream,
+                );
+                profMark(state, P_MOE_W1, 1);
+                cuda.nc_moe_w2_w4a16(
+                    @ptrCast(state.moe_inter_bf16.?),
+                    @ptrCast(blk.moe.experts.w2_data.?),
+                    @ptrCast(blk.moe.experts.w2_scale.?),
+                    @ptrCast(state.moe_group_weight.?),
+                    @ptrCast(state.moe_group_slot.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(state.moe_assign_out.?),
+                    @ptrCast(state.moe_tile_offsets2.?),
+                    @ptrCast(state.moe_counter.? + 1),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(n_tiles_w2),
+                    state.stream,
+                );
+                profMark(state, P_MOE_W2, 1);
+                cuda.nc_moe_reduce_topk(
+                    @ptrCast(state.moe_assign_out.?),
+                    @ptrCast(state.moe_accum_f32.?),
                     @intCast(total_rows),
                     @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.MOE_TOPK),
                     state.stream,
                 );
-                if (use_prefill) {
-                    cuda.nc_moe_w1_fp4(
-                    @ptrCast(state.moe_quant_latent.?),
-                    @ptrCast(state.moe_quant_latent_scale.?),
-                    @ptrCast(state.moe_group_token.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(blk.moe.experts.w1_data.?),
-                    @ptrCast(blk.moe.experts.w1_scale.?),
-                    @ptrCast(state.moe_inter_fp8.?),
-                    @ptrCast(state.moe_inter_scale.?),
-                    @ptrCast(state.moe_tile_offsets.?),
-                    @ptrCast(state.moe_counter.?),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(n_tiles_w1),
-                    config.CLAMP_SCALE,
+                cuda.nc_f32_to_bf16(
+                    @ptrCast(state.moe_accum_f32.?),
+                    @ptrCast(state.moe_latent_o.?),
+                    @as(i64, @intCast(total_rows)) * @as(i64, config.MOE_LATENT_DIM),
                     state.stream,
                 );
-                    cuda.nc_moe_w2_fp4(
-                    @ptrCast(state.moe_inter_fp8.?),
-                    @ptrCast(state.moe_inter_scale.?),
-                    @ptrCast(blk.moe.experts.w2_data.?),
-                    @ptrCast(blk.moe.experts.w2_scale.?),
-                    @ptrCast(state.moe_group_weight.?),
-                    @ptrCast(state.moe_group_slot.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(state.moe_assign_bf16.?),
-                    @ptrCast(state.moe_tile_offsets2.?),
-                    @ptrCast(state.moe_counter.? + 1),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    @intCast(n_tiles_w2),
-                    state.stream,
-                );
-                } else {
-                    cuda.nc_moe_w1_fp4_decode(
-                    @ptrCast(state.moe_quant_latent.?),
-                    @ptrCast(state.moe_quant_latent_scale.?),
-                    @ptrCast(state.moe_group_token.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(blk.moe.experts.w1_data.?),
-                    @ptrCast(blk.moe.experts.w1_scale.?),
-                    @ptrCast(state.moe_inter_fp8.?),
-                    @ptrCast(state.moe_inter_scale.?),
-                    @ptrCast(state.moe_tile_offsets.?),
-                    @ptrCast(state.moe_counter.?),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(n_tiles_w1),
-                    config.CLAMP_SCALE,
-                    state.stream,
-                );
-                    cuda.nc_moe_w2_fp4_decode(
-                    @ptrCast(state.moe_inter_fp8.?),
-                    @ptrCast(state.moe_inter_scale.?),
-                    @ptrCast(blk.moe.experts.w2_data.?),
-                    @ptrCast(blk.moe.experts.w2_scale.?),
-                    @ptrCast(state.moe_group_weight.?),
-                    @ptrCast(state.moe_group_slot.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(state.moe_assign_bf16.?),
-                    @ptrCast(state.moe_tile_offsets2.?),
-                    @ptrCast(state.moe_counter.? + 1),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    @intCast(n_tiles_w2),
-                    state.stream,
-                );
-                }
-                cuda.nc_moe_reduce_rmsnorm_bf16(
-                    @ptrCast(state.moe_assign_bf16.?),
+                cuda.nc_rmsnorm(
+                    @ptrCast(state.moe_latent_o.?),
                     @ptrCast(blk.moe.routed_norm.?),
                     @ptrCast(state.moe_latent_n.?),
                     @intCast(total_rows),
                     @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_TOPK),
                     config.NORM_EPS,
                     state.stream,
                 );
+                profMark(state, P_MOE_REDUCE, 1);
                 try ltCheck(cuda.nc_lt_bf16_bf16(
                     lt,
                     @ptrCast(state.moe_latent_n.?),
@@ -1874,6 +1846,7 @@ fn forwardBatchFastCore(
                     @intCast(config.MOE_LATENT_DIM),
                     state.stream,
                 ));
+                profMark(state, P_MOE_UP, 1);
                 cuda.nc_wide_write_dual_update_dual_read_rmsnorm_fused_fast(
                     @ptrCast(state.wide_streams.?),
                     @ptrCast(state.mixer_out.?),
@@ -2241,7 +2214,7 @@ fn replayTokens(state: *CoreState, slot_id: u32, tokens_host: []const u32, count
         row_slot_host[r] = slot_id;
         row_pos_host[r] = start_pos + r;
     }
-    try forwardBatch(state, count, 1, descs[0..1], row_slot_host[0..count], row_pos_host[0..count], tokens_host[0..count]);
+    try forwardBatchFast(state, count, 1, descs[0..1], row_slot_host[0..count], row_pos_host[0..count], tokens_host[0..count]);
 }
 
 fn computeWeightsBytes() u64 {
@@ -2982,10 +2955,57 @@ fn mtpLayerForward(state: *CoreState, n_rows: u32, long_ctx: bool, dsa_grid: u32
     const total_assign: u32 = n_rows * config.MOE_TOPK;
     const max_active: u32 = @min(config.MOE_EXPERTS, total_assign);
     cuda.nc_moe_dispatch_fused(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_active_experts.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
-    cuda.nc_moe_w1_grouped(@ptrCast(state.moe_latent_in.?), @ptrCast(mtp.moe.experts.w1_data.?), @ptrCast(mtp.moe.experts.w1_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_inter.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), config.CLAMP_SCALE, @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
-    const use_w2_mask = total_assign > 80;
-    if (use_w2_mask) cuda.nc_moe_w2_masks(@ptrCast(state.moe_inter.?), @ptrCast(state.moe_w2_mask.?), @intCast(total_assign), @intCast(config.MOE_EXPERT_HIDDEN), routed_stream);
-    cuda.nc_moe_w2_grouped(@ptrCast(state.moe_inter.?), if (use_w2_mask) @ptrCast(state.moe_w2_mask.?) else null, @ptrCast(mtp.moe.experts.w2_data.?), @ptrCast(mtp.moe.experts.w2_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_assign_out.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
+    const mtp_bm: u32 = 96;
+    const mtp_bn: u32 = 128;
+    const mtp_n_tiles_w1: u32 = (config.MOE_EXPERT_HIDDEN + mtp_bn - 1) / mtp_bn;
+    const mtp_n_tiles_w2: u32 = (config.MOE_LATENT_DIM + mtp_bn - 1) / mtp_bn;
+    const mtp_n_tiles_w1_work: u32 = mtp_n_tiles_w1 / 16;
+    cuda.nc_moe_count_prefix_worklist(
+        @ptrCast(state.moe_topk_ids.?),
+        @ptrCast(state.moe_group_offsets.?),
+        @ptrCast(state.moe_group_cursor.?),
+        @ptrCast(state.moe_tile_offsets.?),
+        @ptrCast(state.moe_tile_offsets2.?),
+        @ptrCast(state.moe_counter.?),
+        @intCast(total_assign),
+        @intCast(config.MOE_EXPERTS),
+        @intCast(mtp_bm),
+        @intCast(mtp_n_tiles_w1_work),
+        @intCast(mtp_n_tiles_w2),
+        routed_stream,
+    );
+    cuda.nc_moe_w1_w4a16(
+        @ptrCast(state.moe_latent_in.?),
+        @ptrCast(state.moe_group_token.?),
+        @ptrCast(state.moe_group_offsets.?),
+        @ptrCast(mtp.moe.experts.w1_data.?),
+        @ptrCast(mtp.moe.experts.w1_scale.?),
+        @ptrCast(state.moe_inter_bf16.?),
+        @ptrCast(state.moe_tile_offsets.?),
+        @ptrCast(state.moe_counter.?),
+        @intCast(config.MOE_EXPERTS),
+        @intCast(config.MOE_EXPERT_HIDDEN),
+        @intCast(config.MOE_LATENT_DIM),
+        @intCast(mtp_n_tiles_w1),
+        config.CLAMP_SCALE,
+        routed_stream,
+    );
+    cuda.nc_moe_w2_w4a16(
+        @ptrCast(state.moe_inter_bf16.?),
+        @ptrCast(mtp.moe.experts.w2_data.?),
+        @ptrCast(mtp.moe.experts.w2_scale.?),
+        @ptrCast(state.moe_group_weight.?),
+        @ptrCast(state.moe_group_slot.?),
+        @ptrCast(state.moe_group_offsets.?),
+        @ptrCast(state.moe_assign_out.?),
+        @ptrCast(state.moe_tile_offsets2.?),
+        @ptrCast(state.moe_counter.? + 1),
+        @intCast(config.MOE_EXPERTS),
+        @intCast(config.MOE_LATENT_DIM),
+        @intCast(config.MOE_EXPERT_HIDDEN),
+        @intCast(mtp_n_tiles_w2),
+        routed_stream,
+    );
     cuda.nc_moe_reduce_topk(@ptrCast(state.moe_assign_out.?), @ptrCast(state.moe_accum_f32.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_TOPK), routed_stream);
     cuda.nc_f32_to_bf16(@ptrCast(state.moe_accum_f32.?), @ptrCast(state.moe_latent_o.?), @as(i64, @intCast(n_rows)) * @as(i64, config.MOE_LATENT_DIM), routed_stream);
     cuda.nc_rmsnorm(@ptrCast(state.moe_latent_o.?), @ptrCast(mtp.moe.routed_norm.?), @ptrCast(state.moe_latent_n.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), config.NORM_EPS, routed_stream);
@@ -3279,7 +3299,11 @@ fn stepDecode(
         }
         try uploadStepInputs(state, num_slots, num_slots, descs[0..num_slots], row_slot_host[0..num_slots], row_pos_host[0..num_slots], token_ids[0..num_slots]);
         const long_ctx = anyLongRow(row_pos_host[0..num_slots]);
-        try forwardBatchCore(state, num_slots, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..num_slots]), false);
+        if (num_slots >= FAST_M_THRESHOLD) {
+            try forwardBatchFastCore(state, num_slots, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..num_slots]), false, false, 0, 0, &.{});
+        } else {
+            try forwardBatchCore(state, num_slots, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..num_slots]), false);
+        }
         try computeTopkForRows(state, state.final_hidden.?, num_slots, top_k, out_ids_host, out_logits_host, out_lse_host, 0);
         var j: u32 = 0;
         while (j < num_slots) : (j += 1) {
@@ -3344,7 +3368,11 @@ fn stepVerify(
     try uploadStepInputs(state, total_rows, num_slots, descs[0..num_slots], row_slot_host[0..total_rows], row_pos_host[0..total_rows], tokens_flat[0..total_rows]);
     const long_ctx = anyLongRow(row_pos_host[0..total_rows]);
     if (want_topk) {
-        try forwardBatchCore(state, total_rows, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..total_rows]), false);
+        if (total_rows >= FAST_M_THRESHOLD) {
+            try forwardBatchFastCore(state, total_rows, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..total_rows]), false, false, 0, 0, &.{});
+        } else {
+            try forwardBatchCore(state, total_rows, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..total_rows]), false);
+        }
         try computeTopkForRows(state, state.final_hidden.?, total_rows, top_k, out_ids_host, out_logits_host, out_lse_host, 0);
         var r: u32 = 0;
         while (r < total_rows) : (r += 1) {
