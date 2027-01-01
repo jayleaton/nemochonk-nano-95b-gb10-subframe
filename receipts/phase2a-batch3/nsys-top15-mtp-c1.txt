@@ -1,0 +1,17 @@
+per-step decode kernel time (ms/step), 8 steps, total 39.49 ms/step
+rank kernel                                               grid  block   inst  total_ms   ms/step      %
+   1 void gemv_mxfp8_multi_kernel<(int)4, (bool)0       2304x1    256   32.0    67.117     8.390  21.2%
+   2 void moe_w1_decode_smem_kernel<(int)4>(const        64x40    256   28.0    44.368     5.546  14.0%
+   3 void moe_w2_decode_kernel<(int)4>(const __nv        12x40    512   28.0    41.734     5.217  13.2%
+   4 void gemv_mxfp8_multi_kernel<(int)4, (bool)0        384x1    256   72.0    35.686     4.461  11.3%
+   5 void gemv_mxfp8_multi_kernel<(int)4, (bool)1      32768x1    256    1.0    29.048     3.631   9.2%
+   6 void gemv_mxfp8_multi_kernel<(int)4, (bool)0        512x1    256   28.0    16.507     2.063   5.2%
+   7 pca_scores_kernel(const float *, const unsig       8192x1    256    3.0     7.614     0.952   2.4%
+   8 void gemv_bf16_multi_kernel<(int)8, (int)4,         768x1    256   28.0     6.586     0.823   2.1%
+   9 void gemv_bf16_multi_kernel<(int)8, (int)4,         512x1    256   28.0     6.227     0.778   2.0%
+  10 void gemv_mxfp8_m1_kernel<(bool)0>(const __n        384x1    256   10.0     5.707     0.713   1.8%
+  11 void gemv_bf16_multi_kernel<(int)4, (int)4,        1536x1    256   28.0     5.692     0.712   1.8%
+  12 void gemv_mxfp8_multi_kernel<(int)4, (bool)0       1536x1    256    4.0     5.672     0.709   1.8%
+  13 void wide_write_dual_read_rmsnorm_kernel<(in          4x1    512   72.0     5.425     0.678   1.7%
+  14 gdp_householder3_slots_kernel(const __nv_bfl         24x8    256   64.0     5.266     0.658   1.7%
+  15 void gemv_mxfp8_multi_kernel<(int)4, (bool)0        576x1    256    8.0     4.766     0.596   1.5%

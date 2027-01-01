@@ -211,13 +211,19 @@ __global__ void moe_w1_decode_reg_kernel(
             int n = n0 + warp * 8 + rr;
             if (n >= hidden_dim) break;
             int64_t row_idx = static_cast<int64_t>(e) * hidden_dim + n;
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(w1_data + row_idx * (latent_dim / 2));
             const uint8_t* s_ptr = w1_scale + row_idx * nbk;
+            int n_tiles = hidden_dim / 128;
+            int n_stages = latent_dim / 128;
+            int n_tile = n >> 7;
+            int col = n & 127;
             float acc[MAX_M];
             #pragma unroll
             for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
             if (lane < nbk) {
-                uint4 wv = ld_cs_u4(w_ptr + lane);
+                int stage = lane >> 2;
+                int kb = lane & 3;
+                const uint8_t* tile = w1_data + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * 8192;
+                uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(tile + col * 64 + kb * 16));
                 float sc = ue8m0_to_float(ld_cs_u8(s_ptr + lane));
                 const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
                 float2 wf[16];
@@ -257,8 +263,14 @@ __global__ void moe_w1_decode_reg_kernel(
 }
 
 // Decode w1 with transposed shared X for larger MAX_M (conflict-free shared reads).
+static __device__ __forceinline__ float2 decode_fp4_from_u4(uint4 w, int j) {
+    uint32_t word = (j < 4) ? w.x : (j < 8) ? w.y : (j < 12) ? w.z : w.w;
+    uint8_t byte = static_cast<uint8_t>((word >> (8 * (j & 3))) & 0xFFu);
+    return decode_fp4x2(byte);
+}
+
 template <int MAX_M>
-__global__ void moe_w1_decode_smem_kernel(
+__global__ __launch_bounds__(256, 3) void moe_w1_decode_smem_kernel(
     const bf16* __restrict__ x_latent,
     const uint8_t* __restrict__ w1_data,
     const uint8_t* __restrict__ w1_scale,
@@ -292,53 +304,148 @@ __global__ void moe_w1_decode_smem_kernel(
             }
         }
         __syncthreads();
-        for (int rr = 0; rr < 8; ++rr) {
-            int n = n0 + warp * 8 + rr;
-            if (n >= hidden_dim) break;
-            int64_t row_idx = static_cast<int64_t>(e) * hidden_dim + n;
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(w1_data + row_idx * (latent_dim / 2));
-            const uint8_t* s_ptr = w1_scale + row_idx * nbk;
-            float acc[MAX_M];
-            #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+        for (int rr = 0; rr < 8; rr += 2) {
+            int n_base = n0 + warp * 8 + rr;
+            if (n_base >= hidden_dim) break;
+            int n_tiles = hidden_dim / 128;
+            int n_stages = latent_dim / 128;
+            int n_tile = n_base >> 7;
+            int col_base = n_base & 127;
+            uint4 wv[2];
+            float sc[2];
             if (lane < nbk) {
-                uint4 wv = ld_cs_u4(w_ptr + lane);
-                float sc = ue8m0_to_float(ld_cs_u8(s_ptr + lane));
-                const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
-                float2 wf[16];
+                int stage = lane >> 2;
+                int kb = lane & 3;
+                const uint8_t* tile = w1_data + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * 8192;
                 #pragma unroll
-                for (int j = 0; j < 16; ++j) wf[j] = decode_fp4x2(wb[j]);
+                for (int g = 0; g < 2; ++g) {
+                    int n = n_base + g;
+                    if (n < hidden_dim) {
+                        wv[g] = ld_cs_u4(reinterpret_cast<const uint4*>(tile + (col_base + g) * 64 + kb * 16));
+                        int64_t row_idx = static_cast<int64_t>(e) * hidden_dim + n;
+                        sc[g] = ue8m0_to_float(ld_cs_u8(w1_scale + row_idx * nbk + lane));
+                    }
+                }
+            }
+            float acc[2][MAX_M];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) for (int m = 0; m < MAX_M; ++m) acc[g][m] = 0.0f;
+            float bs[2][MAX_M][4];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) for (int m = 0; m < MAX_M; ++m) for (int b = 0; b < 4; ++b) bs[g][m][b] = 0.0f;
+            if (lane < nbk) {
                 #pragma unroll
-                for (int m = 0; m < MAX_M; ++m) {
-                    if (m < clen) {
-                        float bs0 = 0.f, bs1 = 0.f, bs2 = 0.f, bs3 = 0.f;
-                        #pragma unroll
-                        for (int j = 0; j < 16; ++j) {
+                for (int j = 0; j < 16; ++j) {
+                    float2 wf[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) wf[g] = decode_fp4_from_u4(wv[g], j);
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < clen) {
                             float x0 = s_x[(m * 32 + 2 * j) * nbk + lane];
                             float x1 = s_x[(m * 32 + 2 * j + 1) * nbk + lane];
-                            if ((j & 3) == 0) { bs0 = fmaf(wf[j].x, x0, bs0); bs0 = fmaf(wf[j].y, x1, bs0); }
-                            else if ((j & 3) == 1) { bs1 = fmaf(wf[j].x, x0, bs1); bs1 = fmaf(wf[j].y, x1, bs1); }
-                            else if ((j & 3) == 2) { bs2 = fmaf(wf[j].x, x0, bs2); bs2 = fmaf(wf[j].y, x1, bs2); }
-                            else { bs3 = fmaf(wf[j].x, x0, bs3); bs3 = fmaf(wf[j].y, x1, bs3); }
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if ((j & 3) == 0) { bs[g][m][0] = fmaf(wf[g].x, x0, bs[g][m][0]); bs[g][m][0] = fmaf(wf[g].y, x1, bs[g][m][0]); }
+                                else if ((j & 3) == 1) { bs[g][m][1] = fmaf(wf[g].x, x0, bs[g][m][1]); bs[g][m][1] = fmaf(wf[g].y, x1, bs[g][m][1]); }
+                                else if ((j & 3) == 2) { bs[g][m][2] = fmaf(wf[g].x, x0, bs[g][m][2]); bs[g][m][2] = fmaf(wf[g].y, x1, bs[g][m][2]); }
+                                else { bs[g][m][3] = fmaf(wf[g].x, x0, bs[g][m][3]); bs[g][m][3] = fmaf(wf[g].y, x1, bs[g][m][3]); }
+                            }
                         }
-                        acc[m] = fmaf((bs0 + bs1) + (bs2 + bs3), sc, acc[m]);
+                    }
+                }
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < clen) acc[g][m] = fmaf((bs[g][m][0] + bs[g][m][1]) + (bs[g][m][2] + bs[g][m][3]), sc[g], acc[g][m]);
                     }
                 }
             }
             #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) {
-                if (m < clen) {
-                    float sum = warp_sum(acc[m]);
-                    if (lane == 0) {
-                        float clamped = clamp_scale * tanhf(sum / clamp_scale);
-                        float r = fmaxf(0.0f, clamped);
-                        inter_out[static_cast<int64_t>(cs + m) * hidden_dim + n] = f2bf(r * r);
+            for (int g = 0; g < 2; ++g) {
+                int n = n_base + g;
+                if (n >= hidden_dim) break;
+                #pragma unroll
+                for (int m = 0; m < MAX_M; ++m) {
+                    if (m < clen) {
+                        float sum = warp_sum(acc[g][m]);
+                        if (lane == 0) {
+                            float clamped = clamp_scale * tanhf(sum / clamp_scale);
+                            float r = fmaxf(0.0f, clamped);
+                            inter_out[static_cast<int64_t>(cs + m) * hidden_dim + n] = f2bf(r * r);
+                        }
                     }
                 }
             }
         }
         __syncthreads();
     }
+}
+
+__global__ void moe_count_kernel(const int32_t* __restrict__ topk_ids, uint32_t* __restrict__ counts, int total)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        atomicAdd(&counts[topk_ids[i]], 1u);
+    }
+}
+
+extern "C" void nc_moe_count(const void* topk_ids, void* counts, int total, int num_experts, void* stream)
+{
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    cudaMemsetAsync(counts, 0, static_cast<size_t>(num_experts) * 4, st);
+    int grid = (total + 255) / 256;
+    moe_count_kernel<<<grid, 256, 0, st>>>(
+        static_cast<const int32_t*>(topk_ids), static_cast<uint32_t*>(counts), total);
+}
+
+__global__ void moe_prefix_sum_kernel(
+    const uint32_t* __restrict__ counts, uint32_t* __restrict__ offsets,
+    uint32_t* __restrict__ cursor, int num_experts)
+{
+    if (threadIdx.x != 0) return;
+    uint32_t run = 0u;
+    for (int e = 0; e < num_experts; ++e) {
+        offsets[e] = run;
+        cursor[e] = run;
+        run += counts[e];
+    }
+    offsets[num_experts] = run;
+}
+
+extern "C" void nc_moe_prefix_sum(const void* counts, void* offsets, void* cursor, int num_experts, void* stream)
+{
+    moe_prefix_sum_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(counts), static_cast<uint32_t*>(offsets),
+        static_cast<uint32_t*>(cursor), num_experts);
+}
+
+__global__ void moe_scatter_kernel(
+    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+    uint32_t* __restrict__ cursor, uint32_t* __restrict__ group_token,
+    uint32_t* __restrict__ group_slot, float* __restrict__ group_weight,
+    int total, int top_k)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int e = topk_ids[i];
+    uint32_t pos = atomicAdd(&cursor[e], 1u);
+    group_token[pos] = static_cast<uint32_t>(i / top_k);
+    group_slot[pos] = static_cast<uint32_t>(i);
+    group_weight[pos] = topk_weights[i];
+}
+
+extern "C" void nc_moe_scatter(
+    const void* topk_ids, const void* topk_weights, const void* cursor,
+    void* group_token, void* group_slot, void* group_weight, int total, int top_k, int num_experts, void* stream)
+{
+    (void)num_experts;
+    int grid = (total + 255) / 256;
+    moe_scatter_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int32_t*>(topk_ids), static_cast<const float*>(topk_weights),
+        static_cast<uint32_t*>(const_cast<void*>(cursor)), static_cast<uint32_t*>(group_token),
+        static_cast<uint32_t*>(group_slot), static_cast<float*>(group_weight), total, top_k);
 }
 
 // Prefill w1 (original chunked shared-X kernel, used for total_rows > 32).
@@ -375,13 +482,19 @@ __global__ void moe_w1_prefill_kernel(
             int n = n0 + warp * 8 + rr;
             if (n >= hidden_dim) break;
             int64_t row_idx = static_cast<int64_t>(e) * hidden_dim + n;
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(w1_data + row_idx * (latent_dim / 2));
             const uint8_t* s_ptr = w1_scale + row_idx * nbk;
+            int n_tiles = hidden_dim / 128;
+            int n_stages = latent_dim / 128;
+            int n_tile = n >> 7;
+            int col = n & 127;
             float acc[16];
             #pragma unroll
             for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
             for (int bk = lane; bk < nbk; bk += 32) {
-                uint4 wv = ld_cs_u4(w_ptr + bk);
+                int stage = bk >> 2;
+                int kb = bk & 3;
+                const uint8_t* tile = w1_data + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * 8192;
+                uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(tile + col * 64 + kb * 16));
                 float sc = ue8m0_to_float(ld_cs_u8(s_ptr + bk));
                 const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
                 float2 wf[16];
@@ -518,8 +631,11 @@ __global__ void moe_w2_decode_kernel(
             int n = n0 + warp * 4 + rr;
             if (n >= latent_dim) break;
             int64_t row_idx = static_cast<int64_t>(e) * latent_dim + n;
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(w2_data + row_idx * (hidden_dim / 2));
             const uint8_t* s_ptr = w2_scale + row_idx * nbk;
+            int n_tiles = latent_dim / 128;
+            int n_stages = hidden_dim / 128;
+            int n_tile = n >> 7;
+            int col = n & 127;
             float acc[MAX_M];
             #pragma unroll
             for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
@@ -534,7 +650,10 @@ __global__ void moe_w2_decode_kernel(
                     }
                 }
                 if (active_m == 0) continue;
-                uint4 wv = ld_cs_u4(w_ptr + bk);
+                int stage = bk >> 2;
+                int kb = bk & 3;
+                const uint8_t* tile = w2_data + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * 8192;
+                uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(tile + col * 64 + kb * 16));
                 float sc = ue8m0_to_float(ld_cs_u8(s_ptr + bk));
                 const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
                 float2 wf[16];
@@ -600,13 +719,19 @@ __global__ void moe_w2_prefill_kernel(
             int n = n0 + warp * 8 + rr;
             if (n >= latent_dim) break;
             int64_t row_idx = static_cast<int64_t>(e) * latent_dim + n;
-            const uint4* w_ptr = reinterpret_cast<const uint4*>(w2_data + row_idx * (hidden_dim / 2));
             const uint8_t* s_ptr = w2_scale + row_idx * nbk;
+            int n_tiles = latent_dim / 128;
+            int n_stages = hidden_dim / 128;
+            int n_tile = n >> 7;
+            int col = n & 127;
             float acc[16];
             #pragma unroll
             for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
             for (int bk = lane; bk < nbk; bk += 32) {
-                uint4 wv = ld_cs_u4(w_ptr + bk);
+                int stage = bk >> 2;
+                int kb = bk & 3;
+                const uint8_t* tile = w2_data + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * 8192;
+                uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(tile + col * 64 + kb * 16));
                 float sc = ue8m0_to_float(ld_cs_u8(s_ptr + bk));
                 const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
                 float2 wf[16];
@@ -709,3 +834,255 @@ extern "C" void nc_moe_reduce_topk(
     moe_reduce_topk_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const float*>(assign_out), static_cast<float*>(latent_o_f32), T, latent_dim, top_k);
 }
+
+__global__ void moe_reduce_rmsnorm_bf16_kernel(
+    const bf16* __restrict__ assign_out, const bf16* __restrict__ weight,
+    bf16* __restrict__ latent_n, int T, int latent_dim, int top_k, float eps)
+{
+    __shared__ float smem[8];
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tid = threadIdx.x;
+    const bf16* base = assign_out + static_cast<int64_t>(t) * top_k * latent_dim;
+    float ss = 0.0f;
+    bf16 vals[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int d = tid + i * 256;
+        if (d < latent_dim) {
+            float sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                sum += bf2f(base[static_cast<int64_t>(k) * latent_dim + d]);
+            }
+            bf16 ob = f2bf(sum);
+            vals[i] = ob;
+            float v = bf2f(ob);
+            ss += v * v;
+        } else {
+            vals[i] = f2bf(0.0f);
+        }
+    }
+    float inv = rsqrtf(block_sum<256>(ss, smem) / static_cast<float>(latent_dim) + eps);
+    bf16* dst = latent_n + static_cast<int64_t>(t) * latent_dim;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int d = tid + i * 256;
+        if (d < latent_dim) {
+            float v = bf2f(vals[i]);
+            dst[d] = f2bf(v * inv * bf2f(weight[d]));
+        }
+    }
+}
+
+extern "C" void nc_moe_reduce_rmsnorm_bf16(
+    const void* assign_out, const void* weight, void* latent_n,
+    int T, int latent_dim, int top_k, float eps, void* stream)
+{
+    moe_reduce_rmsnorm_bf16_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(assign_out), static_cast<const bf16*>(weight),
+        static_cast<bf16*>(latent_n), T, latent_dim, top_k, eps);
+}
+
+// Fused MoE prep: count + prefix sum + scatter + tile worklist offsets + counter reset in one block.
+__global__ void moe_count_prefix_worklist_kernel(
+    const int32_t* __restrict__ topk_ids,
+    uint32_t* __restrict__ offsets, uint32_t* __restrict__ cursor,
+    uint32_t* __restrict__ tile_offsets_w1, uint32_t* __restrict__ tile_offsets_w2,
+    uint32_t* __restrict__ counters,
+    int total, int num_experts, int bm, int n_tiles_w1, int n_tiles_w2)
+{
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_mt1[512];
+    __shared__ uint32_t s_mt2[512];
+    int tid = threadIdx.x;
+    if (tid < 512) s_cnt[tid] = 0u;
+    __syncthreads();
+    for (int i = tid; i < total; i += blockDim.x) {
+        int ex = topk_ids[i];
+        atomicAdd(&s_cnt[ex], 1u);
+    }
+    __syncthreads();
+    int e = tid;
+    uint32_t c = 0u, mt = 0u, mt1 = 0u, mt2 = 0u;
+    if (e < num_experts) {
+        c = s_cnt[e];
+        mt = (c + static_cast<uint32_t>(bm) - 1u) / static_cast<uint32_t>(bm);
+        mt1 = mt * static_cast<uint32_t>(n_tiles_w1);
+        mt2 = mt * static_cast<uint32_t>(n_tiles_w2);
+        s_cnt[e] = c;
+        s_mt1[e] = mt1;
+        s_mt2[e] = mt2;
+    }
+    __syncthreads();
+    for (int off = 1; off < 512; off <<= 1) {
+        uint32_t a = (e < 512 && e >= off) ? s_cnt[e - off] : 0u;
+        uint32_t b = (e < 512 && e >= off) ? s_mt1[e - off] : 0u;
+        uint32_t d = (e < 512 && e >= off) ? s_mt2[e - off] : 0u;
+        __syncthreads();
+        if (e < 512 && e >= off) {
+            s_cnt[e] += a;
+            s_mt1[e] += b;
+            s_mt2[e] += d;
+        }
+        __syncthreads();
+    }
+    if (e < num_experts) {
+        uint32_t off = s_cnt[e] - c;
+        offsets[e] = off;
+        cursor[e] = off;
+        tile_offsets_w1[e] = s_mt1[e] - mt1;
+        tile_offsets_w2[e] = s_mt2[e] - mt2;
+        if (e == num_experts - 1) {
+            offsets[num_experts] = s_cnt[e];
+            tile_offsets_w1[num_experts] = s_mt1[e];
+            tile_offsets_w2[num_experts] = s_mt2[e];
+        }
+    }
+    if (e == 0) {
+        counters[0] = 0u;
+        counters[1] = 0u;
+    }
+}
+
+extern "C" void nc_moe_count_prefix_worklist(
+    const void* topk_ids, void* offsets, void* cursor,
+    void* tile_offsets_w1, void* tile_offsets_w2, void* counters,
+    int total, int num_experts, int bm, int n_tiles_w1, int n_tiles_w2, void* stream)
+{
+    moe_count_prefix_worklist_kernel<<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int32_t*>(topk_ids), static_cast<uint32_t*>(offsets),
+        static_cast<uint32_t*>(cursor), static_cast<uint32_t*>(tile_offsets_w1),
+        static_cast<uint32_t*>(tile_offsets_w2), static_cast<uint32_t*>(counters),
+        total, num_experts, bm, n_tiles_w1, n_tiles_w2);
+}
+
+
+// Warp-level top-k router selection (fast path). Same selection order/tie-break as sigmoid_bias_topk_kernel.
+__global__ void sigmoid_bias_topk_fast_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ router_bias,
+    int32_t* __restrict__ topk_ids,
+    float* __restrict__ topk_weights,
+    int T, int num_experts, int top_k, float routed_scale, int bias_in_logit_space)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float s_scores[512];
+    __shared__ float s_warp_val[4][10];
+    __shared__ int32_t s_warp_idx[4][10];
+    __shared__ int32_t s_ids[16];
+    __shared__ float s_wts[16];
+    const float* row = logits + static_cast<int64_t>(t) * num_experts;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float my_key[4];
+    int32_t my_idx[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int e = tid + i * 128;
+        if (e < num_experts) {
+            float lg = row[e];
+            float sc = sigmoidf(lg);
+            float key = (bias_in_logit_space ? lg : sc) + router_bias[e];
+            s_scores[e] = sc;
+            my_key[i] = key;
+            my_idx[i] = e;
+        } else {
+            s_scores[e] = 0.0f;
+            my_key[i] = -FLT_MAX;
+            my_idx[i] = e;
+        }
+    }
+    __syncthreads();
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -FLT_MAX;
+        int32_t best_i = 0x7FFFFFFF;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (my_key[i] > best_v || (my_key[i] == best_v && my_idx[i] < best_i)) {
+                best_v = my_key[i];
+                best_i = my_idx[i];
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) { s_warp_val[warp][k] = best_v; s_warp_idx[warp][k] = best_i; }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (my_idx[i] == best_i) my_key[i] = -FLT_MAX;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float cand_v[2];
+        int32_t cand_i[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int c = lane + j * 32;
+            if (c < 40) {
+                int w = c / 10;
+                int kk = c % 10;
+                cand_v[j] = s_warp_val[w][kk];
+                cand_i[j] = s_warp_idx[w][kk];
+            } else {
+                cand_v[j] = -FLT_MAX;
+                cand_i[j] = 0x7FFFFFFF;
+            }
+        }
+        for (int k = 0; k < top_k; ++k) {
+            float best_v = -FLT_MAX;
+            int32_t best_i = 0x7FFFFFFF;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (cand_v[j] > best_v || (cand_v[j] == best_v && cand_i[j] < best_i)) {
+                    best_v = cand_v[j];
+                    best_i = cand_i[j];
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+                if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+            }
+            if (lane == 0) {
+                if (best_i < 0 || best_i >= num_experts) {
+                    s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
+                    s_wts[k] = 0.0f;
+                } else {
+                    s_ids[k] = best_i;
+                    s_wts[k] = isfinite(s_scores[best_i]) ? s_scores[best_i] : 0.0f;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (cand_i[j] == best_i) cand_v[j] = -FLT_MAX;
+            }
+        }
+        if (lane == 0) {
+            float sum_w = 0.0f;
+            for (int k = 0; k < top_k; ++k) sum_w += s_wts[k];
+            float inv_sum = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                topk_ids[static_cast<int64_t>(t) * top_k + k] = s_ids[k];
+                topk_weights[static_cast<int64_t>(t) * top_k + k] = s_wts[k] * inv_sum;
+            }
+        }
+    }
+}
+
+extern "C" void nc_sigmoid_bias_topk_fast(
+    const void* logits, const void* router_bias, void* topk_ids, void* topk_weights,
+    int T, int num_experts, int top_k, float routed_scale, int bias_in_logit_space, void* stream)
+{
+    sigmoid_bias_topk_fast_kernel<<<T, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(logits), static_cast<const float*>(router_bias),
+        static_cast<int32_t*>(topk_ids), static_cast<float*>(topk_weights),
+        T, num_experts, top_k, routed_scale, bias_in_logit_space);
+}
+

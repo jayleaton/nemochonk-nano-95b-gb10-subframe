@@ -4,6 +4,11 @@
 // MXFP8 decode GEMV
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ size_t sf_offset(int outer, int inner, int inner_pad) {
+    size_t tile = static_cast<size_t>(outer / 128) * static_cast<size_t>(inner_pad / 4) + static_cast<size_t>(inner / 4);
+    return tile * 512u + static_cast<size_t>(outer % 32) * 16u + static_cast<size_t>((outer % 128) / 32) * 4u + static_cast<size_t>(inner % 4);
+}
+
 template <bool F32_OUT>
 __global__ void gemv_mxfp8_m1_kernel(
     const bf16* __restrict__ X,
@@ -17,11 +22,11 @@ __global__ void gemv_mxfp8_m1_kernel(
     int n = blockIdx.x * (blockDim.x >> 5) + warp;
     if (n >= N) return;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     const uint8_t* wrow = W_data + static_cast<int64_t>(n) * K;
-    const uint8_t* srow = W_scale + static_cast<int64_t>(n) * nbk;
     float acc = 0.0f;
     for (int bk = lane; bk < nbk; bk += 32) {
-        float sc = ue8m0_to_float(ld_cs_u8(srow + bk));
+        float sc = ue8m0_to_float(ld_cs_u8(W_scale + sf_offset(n, bk, inner_pad)));
         const uint4* wp = reinterpret_cast<const uint4*>(wrow + bk * 32);
         uint4 w0 = ld_cs_u4(wp);
         uint4 w1 = ld_cs_u4(wp + 1);
@@ -59,7 +64,7 @@ __global__ void gemv_mxfp8_m1_kernel(
 }
 
 template <int MAX_M, bool F32_OUT>
-__global__ void gemv_mxfp8_multi_kernel(
+__global__ __maxnreg__(64) void gemv_mxfp8_multi_kernel(
     const bf16* __restrict__ X,
     const uint8_t* __restrict__ W_data,
     const uint8_t* __restrict__ W_scale,
@@ -74,10 +79,10 @@ __global__ void gemv_mxfp8_multi_kernel(
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     const uint8_t* wrow = W_data + static_cast<int64_t>(n) * K;
-    const uint8_t* srow = W_scale + static_cast<int64_t>(n) * nbk;
     for (int bk = lane; bk < nbk; bk += 32) {
-        float sc = ue8m0_to_float(ld_cs_u8(srow + bk));
+        float sc = ue8m0_to_float(ld_cs_u8(W_scale + sf_offset(n, bk, inner_pad)));
         const uint4* wp = reinterpret_cast<const uint4*>(wrow + bk * 32);
         uint4 w0 = ld_cs_u4(wp);
         uint4 w1 = ld_cs_u4(wp + 1);
@@ -264,6 +269,7 @@ __global__ void gemm_mxfp8_kernel(
     int r0 = ty * 4;
     int c0 = tx * 4;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     float acc[4][4];
     #pragma unroll
     for (int r = 0; r < 4; ++r)
@@ -280,7 +286,7 @@ __global__ void gemm_mxfp8_kernel(
             int gn = n0 + r;
             if (gn < N) {
                 uint8_t qb = W_data[static_cast<int64_t>(gn) * K + gk];
-                uint8_t sb = W_scale[static_cast<int64_t>(gn) * nbk + (k0 / 32)];
+                uint8_t sb = W_scale[sf_offset(gn, k0 / 32, inner_pad)];
                 sB[r][c] = fp8_e4m3_to_float(qb) * ue8m0_to_float(sb);
             } else {
                 sB[r][c] = 0.0f;
@@ -403,6 +409,7 @@ __global__ void gemm_mxfp8_m32_kernel(
     int tx = tid & 15;
     int ty = tid >> 4;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     float acc[4][4];
     #pragma unroll
     for (int r = 0; r < 4; ++r)
@@ -429,7 +436,7 @@ __global__ void gemm_mxfp8_m32_kernel(
             int c0 = (tid & 1) * 16;
             int gn = n0 + r;
             if (gn < N) {
-                float sc = ue8m0_to_float(W_scale[static_cast<int64_t>(gn) * nbk + (k0 / 32)]);
+                float sc = ue8m0_to_float(W_scale[sf_offset(gn, k0 / 32, inner_pad)]);
                 const uint4* wp = reinterpret_cast<const uint4*>(W_data + static_cast<int64_t>(gn) * K + k0 + c0);
                 uint4 wv = *wp;
                 const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wv);
@@ -503,77 +510,41 @@ static void launch_mxfp8(
     }
 }
 
+template <int MAX_M, bool F32_OUT>
+static void launch_bf16_multi(
+    const bf16* X, const bf16* W, void* Y,
+    int M, int N, int K, cudaStream_t st)
+{
+    if (N <= 1024) {
+        gemv_bf16_multi_kernel<8, MAX_M, F32_OUT><<<N, 256, 0, st>>>(X, W, Y, M, N, K);
+    } else {
+        int grid = (N + 1) / 2;
+        gemv_bf16_multi_kernel<4, MAX_M, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    }
+}
+
 template <bool F32_OUT>
 static void launch_bf16(
     const bf16* X, const bf16* W, void* Y,
     int M, int N, int K, cudaStream_t st)
 {
     if (M == 1) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_m1_split_kernel<4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_m1_split_kernel<2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
+        if (N <= 1024) {
+            gemv_bf16_m1_split_kernel<8, F32_OUT><<<N, 256, 0, st>>>(X, W, Y, N, K);
         } else {
             int grid = (N + 1) / 2;
             gemv_bf16_m1_split_kernel<4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
         }
     } else if (M <= 2) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_multi_kernel<2, 2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        }
+        launch_bf16_multi<2, F32_OUT>(X, W, Y, M, N, K, st);
     } else if (M <= 4) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_multi_kernel<2, 4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        }
+        launch_bf16_multi<4, F32_OUT>(X, W, Y, M, N, K, st);
     } else if (M <= 8) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 8, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_multi_kernel<2, 8, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 8, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        }
+        launch_bf16_multi<8, F32_OUT>(X, W, Y, M, N, K, st);
     } else if (M <= 16) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 16, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_multi_kernel<2, 16, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 16, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        }
+        launch_bf16_multi<16, F32_OUT>(X, W, Y, M, N, K, st);
     } else if (M <= 32) {
-        if (N <= 256) {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 32, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else if (N <= 1024) {
-            int grid = (N + 3) / 4;
-            gemv_bf16_multi_kernel<2, 32, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        } else {
-            int grid = (N + 1) / 2;
-            gemv_bf16_multi_kernel<4, 32, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
-        }
+        launch_bf16_multi<32, F32_OUT>(X, W, Y, M, N, K, st);
     } else {
         dim3 grid((N + 63) / 64, (M + 63) / 64);
         gemm_bf16_kernel<F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);

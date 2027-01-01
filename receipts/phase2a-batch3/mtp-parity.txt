@@ -1,0 +1,9 @@
+load 0 13.519826412200928
+short_capital: match=True steps=1 acc=0/3 (0.0%) acc0=0/1 acc1=0/1 acc2=0/1 got_len=2 ref_len=2
+short_planet: match=True steps=1 acc=1/3 (33.3%) acc0=1/1 acc1=0/1 acc2=0/1 got_len=3 ref_len=3
+coding_add: match=True steps=5 acc=12/15 (80.0%) acc0=5/5 acc1=4/5 acc2=3/5 got_len=17 ref_len=17
+coding_fib: match=True steps=18 acc=42/54 (77.8%) acc0=16/18 acc1=14/18 acc2=12/18 got_len=60 ref_len=60
+math_arith: match=True steps=1 acc=0/3 (0.0%) acc0=0/1 acc1=0/1 acc2=0/1 got_len=2 ref_len=2
+math_linear: match=True steps=1 acc=1/3 (33.3%) acc0=1/1 acc1=0/1 acc2=0/1 got_len=2 ref_len=2
+multi_turn_name: match=True steps=1 acc=0/3 (0.0%) acc0=0/1 acc1=0/1 acc2=0/1 got_len=2 ref_len=2
+multi_turn_apples: match=True steps=1 acc=1/3 (33.3%) acc0=1/1 acc1=0/1 acc2=0/1 got_len=2 ref_len=2

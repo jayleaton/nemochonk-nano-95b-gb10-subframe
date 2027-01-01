@@ -61,7 +61,11 @@ pub const PCA_RANK: u32 = 256;
 pub const PCA_SHORTLIST: u32 = 2048;
 
 pub const MAX_SLOTS: u32 = 16;
-pub const MAX_CHUNK_ROWS: u32 = 512;
+pub const MAX_CHUNK_ROWS: u32 = 8192;
+pub const MAX_ROWS: u32 = 8448;
+pub const MAX_SLOW_ROWS: u32 = 64;
+pub const MAX_MOE_ASSIGN: u32 = MAX_CHUNK_ROWS * MOE_TOPK;
+pub const MAX_DSA_BATCH_ROWS: u32 = 512;
 pub const DSA_SUBROWS: u32 = 16;
 pub const LOGIT_CHUNK_ROWS: u32 = 32;
 pub const MAX_TOPK: u32 = 1024;

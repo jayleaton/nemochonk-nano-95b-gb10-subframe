@@ -333,6 +333,11 @@ extern "C" void nc_pca_select_topk(
 }
 
 // Exact dot product of mtp_hidden rows with lm_head rows for shortlist ids.
+__device__ __forceinline__ size_t sf_offset_lm(int outer, int inner, int inner_pad) {
+    size_t tile = static_cast<size_t>(outer / 128) * static_cast<size_t>(inner_pad / 4) + static_cast<size_t>(inner / 4);
+    return tile * 512u + static_cast<size_t>(outer % 32) * 16u + static_cast<size_t>((outer % 128) / 32) * 4u + static_cast<size_t>(inner % 4);
+}
+
 __global__ void lm_head_shortlist_kernel(
     const bf16* __restrict__ hidden,
     const uint8_t* __restrict__ lm_data,
@@ -348,12 +353,12 @@ __global__ void lm_head_shortlist_kernel(
     if (id < 0) return;
     int lane = threadIdx.x & 31;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     const uint8_t* wrow = lm_data + static_cast<int64_t>(id) * K;
-    const uint8_t* srow = lm_scale + static_cast<int64_t>(id) * nbk;
     const bf16* xrow = hidden + static_cast<int64_t>(t) * K;
     float acc = 0.0f;
     for (int bk = lane; bk < nbk; bk += 32) {
-        float sc = ue8m0_to_float(ld_cs_u8(srow + bk));
+        float sc = ue8m0_to_float(ld_cs_u8(lm_scale + sf_offset_lm(id, bk, inner_pad)));
         const uint4* wp = reinterpret_cast<const uint4*>(wrow + bk * 32);
         uint4 w0 = ld_cs_u4(wp);
         uint4 w1 = ld_cs_u4(wp + 1);

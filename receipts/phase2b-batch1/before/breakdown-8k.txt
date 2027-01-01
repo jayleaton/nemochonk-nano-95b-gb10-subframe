@@ -1,0 +1,28 @@
+48516.366 ms   448 moe_w2_grouped_kernel(const __nv_bfloat16 *, const unsigned char *, const unsigned char *, const uns
+37491.752 ms   448 moe_w1_grouped_kernel(const __nv_bfloat16 *, const unsigned char *, const unsigned char *, const uns
+20233.078 ms  2432 void gemm_mxfp8_kernel<(bool)0>(const __nv_bfloat16 *, const unsigned char *, const unsigned char *,
+ 1301.509 ms  1536 void gemm_bf16_kernel<(bool)0>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, int, int, int)
+  906.050 ms   128 sparse_mqa_fp8_attn_kernel(const __nv_bfloat16 *, const unsigned char *const *, const int *, __nv_bf
+  601.673 ms   512 gdp_householder3_slots_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, c
+  498.937 ms   448 void gemm_bf16_kernel<(bool)1>(const __nv_bfloat16 *, const __nv_bfloat16 *, void *, int, int, int)
+  154.432 ms  3072 dsa_score_kernel(const unsigned char *, const float *, const unsigned char *const *, float *, const 
+  139.674 ms  1152 wide_write_dual_read_rmsnorm_kernel(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, c
+   94.741 ms   448 moe_scatter_kernel(const int *, const float *, const unsigned int *, unsigned int *, unsigned int *,
+   87.495 ms  3072 select_topk_radix_kernel(const float *, int, int *, const int *, int, int)
+   79.499 ms   512 gdp_causal_conv1d_silu_slots_kernel(const __nv_bfloat16 *, int, const __nv_bfloat16 *, const GdpSlot
+   41.578 ms   448 moe_count_kernel(const int *, unsigned int *, int, int)
+   26.441 ms   448 moe_reduce_topk_kernel(const float *, float *, int, int, int)
+   11.239 ms   512 clamped_relu2_kernel(const __nv_bfloat16 *, __nv_bfloat16 *, long, float)
+    7.745 ms   512 gdp_gated_rmsnorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, int, const __nv_bfloat16 *, _
+    6.219 ms   448 sigmoid_bias_topk_kernel(const float *, const float *, int *, float *, int, int, int, float, int)
+    4.388 ms   448 moe_prefix_sum_kernel(const unsigned int *, unsigned int *, unsigned int *, int)
+    3.804 ms   256 layernorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 
+    3.617 ms     1 void gemv_mxfp8_kernel<(int)16, (bool)1>(const __nv_bfloat16 *, const unsigned char *, const unsigne
+    2.514 ms   448 rmsnorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, int, float)
+    1.676 ms   448 f32_to_bf16_kernel(const float *, __nv_bfloat16 *, long)
+    0.918 ms   128 dsa_indexer_prep_cache_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, i
+    0.859 ms    16 embed_wide_init_kernel(const int *, const __nv_bfloat16 *, __nv_bfloat16 *, int, int, int)
+    0.531 ms   128 sparse_mqa_write_fp8_kv_kernel(const __nv_bfloat16 *, unsigned char *const *, const int *, const int
+    0.488 ms     1 argmax_kernel(const float *, unsigned int *, int, int)
+    0.477 ms    16 wide_read_rmsnorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_b
+TOTAL 110217.701

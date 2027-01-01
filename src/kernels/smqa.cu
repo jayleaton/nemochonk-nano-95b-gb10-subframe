@@ -212,56 +212,94 @@ __global__ void select_topk_radix_kernel(
         return;
     }
     const float* row = scores + static_cast<int64_t>(t) * stride;
-    __shared__ uint32_t hist[256];
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_total[8];
+    __shared__ uint32_t s_chosen;
+    __shared__ uint32_t s_rem_new;
     __shared__ uint32_t prefix_bits;
     __shared__ uint32_t remaining_k;
-    __shared__ uint32_t write_cnt;
-    if (threadIdx.x == 0) {
+    __shared__ uint32_t write_cnt_gt;
+    __shared__ uint32_t write_cnt_eq;
+    __shared__ int32_t tmp_eq[2048];
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (tid == 0) {
         prefix_bits = 0u;
         remaining_k = static_cast<uint32_t>(topk);
     }
     __syncthreads();
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        if (threadIdx.x < 256) hist[threadIdx.x] = 0u;
+    for (int shift = 21; shift >= 0; shift -= 11) {
+        for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
         __syncthreads();
         uint32_t pfx = prefix_bits;
-        uint32_t pfx_mask = (shift == 24) ? 0u : (~((1u << (shift + 8)) - 1u));
-        for (int j = threadIdx.x; j < valid_len; j += blockDim.x) {
+        uint32_t pfx_mask = (shift == 21) ? 0u : (~((1u << (shift + 11)) - 1u));
+        for (int j = tid; j < valid_len; j += blockDim.x) {
             uint32_t ord = float_to_ord(row[j]);
             if ((ord & pfx_mask) == pfx) {
-                uint32_t bucket = (ord >> shift) & 0xFFu;
+                uint32_t bucket = (ord >> shift) & 0x7FFu;
                 atomicAdd(&hist[bucket], 1u);
             }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t rem = remaining_k;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                uint32_t c = hist[b];
-                if (c >= rem) { chosen = static_cast<uint32_t>(b); break; }
-                rem -= c;
+        uint32_t orig[8];
+        uint32_t lsuf[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) orig[i] = hist[tid * 8 + i];
+        uint32_t run = 0;
+        #pragma unroll
+        for (int i = 7; i >= 0; --i) { run += orig[i]; lsuf[i] = run; }
+        uint32_t group_total = lsuf[0];
+        uint32_t val = group_total;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t tmp = __shfl_down_sync(0xffffffffu, val, off);
+            if (lane + off < 32) val += tmp;
+        }
+        if (lane == 0) warp_total[warp] = val;
+        __syncthreads();
+        uint32_t after_warp = 0;
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (warp + w < 8) after_warp += warp_total[warp + w];
+        }
+        uint32_t total_suffix_group = val + after_warp;
+        uint32_t after_group = total_suffix_group - group_total;
+        uint32_t rem = remaining_k;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t suffix = lsuf[i] + after_group;
+            uint32_t suffix_next = suffix - orig[i];
+            if (suffix >= rem && suffix_next < rem) {
+                s_chosen = tid * 8 + i;
+                s_rem_new = rem - suffix_next;
             }
-            prefix_bits = pfx | (chosen << shift);
-            remaining_k = rem;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            prefix_bits = pfx | (s_chosen << shift);
+            remaining_k = s_rem_new;
         }
         __syncthreads();
     }
     uint32_t thresh = prefix_bits;
-    if (threadIdx.x == 0) write_cnt = 0u;
+    if (tid == 0) { write_cnt_gt = 0u; write_cnt_eq = 0u; }
     __syncthreads();
-    for (int j = threadIdx.x; j < valid_len; j += blockDim.x) {
-        if (float_to_ord(row[j]) > thresh) {
-            uint32_t pos = atomicAdd(&write_cnt, 1u);
+    for (int j = tid; j < valid_len; j += blockDim.x) {
+        uint32_t ord = float_to_ord(row[j]);
+        if (ord > thresh) {
+            uint32_t pos = atomicAdd(&write_cnt_gt, 1u);
             if (pos < static_cast<uint32_t>(topk)) dst[pos] = j;
+        } else if (ord == thresh) {
+            uint32_t pos = atomicAdd(&write_cnt_eq, 1u);
+            if (pos < static_cast<uint32_t>(topk)) tmp_eq[pos] = j;
         }
     }
     __syncthreads();
-    for (int j = threadIdx.x; j < valid_len; j += blockDim.x) {
-        if (float_to_ord(row[j]) == thresh) {
-            uint32_t pos = atomicAdd(&write_cnt, 1u);
-            if (pos < static_cast<uint32_t>(topk)) dst[pos] = j;
-        }
+    uint32_t cnt_gt = write_cnt_gt;
+    uint32_t need_eq = (cnt_gt < static_cast<uint32_t>(topk)) ? (static_cast<uint32_t>(topk) - cnt_gt) : 0u;
+    for (uint32_t i = tid; i < need_eq; i += blockDim.x) {
+        dst[cnt_gt + i] = tmp_eq[i];
     }
 }
 
@@ -302,7 +340,7 @@ __global__ void sparse_mqa_write_fp8_kv_kernel(
     dst[lane + 32] = fp8_e4m3_bits(fminf(fmaxf(v1 * inv, -448.0f), 448.0f));
     dst[lane + 64] = fp8_e4m3_bits(fminf(fmaxf(v2 * inv, -448.0f), 448.0f));
     dst[lane + 96] = fp8_e4m3_bits(fminf(fmaxf(v3 * inv, -448.0f), 448.0f));
-    if (lane == 0) reinterpret_cast<float*>(row + 512)[warp] = sc;
+    if (lane == 0) row[512 + warp] = static_cast<uint8_t>((__float_as_uint(sc) >> 23) & 0xFFu);
 }
 
 extern "C" void nc_sparse_mqa_write_kv(
@@ -349,9 +387,11 @@ __global__ void sparse_mqa_fp8_attn_kernel(
         int pos = (max_valid_pos < topk) ? ki : topk_indices[static_cast<int64_t>(t) * topk + ki];
         if (pos < 0 || pos > max_valid_pos) continue;
         const uint8_t* row = slot_kv_base[row_slot[t]] + kv_row_off(layer, pos, max_seq_len);
-        const float* scales = reinterpret_cast<const float*>(row + 512);
-        float ks0 = scales[0], ks1 = scales[1];
-        float vs0 = scales[2], vs1 = scales[3];
+        const uint8_t* sc = row + 512;
+        float ks0 = (sc[0] == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(sc[0]) << 23);
+        float ks1 = (sc[1] == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(sc[1]) << 23);
+        float vs0 = (sc[2] == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(sc[2]) << 23);
+        float vs1 = (sc[3] == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(sc[3]) << 23);
         uint32_t k0_p = *reinterpret_cast<const uint32_t*>(row + lane * 4);
         uint32_t k1_p = *reinterpret_cast<const uint32_t*>(row + 128 + lane * 4);
         const uint8_t* k0b = reinterpret_cast<const uint8_t*>(&k0_p);
@@ -429,3 +469,120 @@ extern "C" void nc_sparse_mqa_attn(
         static_cast<const int*>(row_pos), static_cast<const int*>(row_slot),
         T, max_seq_len, layer, num_layers, n_heads, topk);
 }
+
+__global__ void select_topk_radix_fp16_kernel(
+    const __half* __restrict__ scores,
+    int stride,
+    int32_t* __restrict__ topk_indices,
+    const int* __restrict__ row_pos,
+    int T, int topk)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int valid_len = row_pos[t] + 1;
+    int32_t* dst = topk_indices + static_cast<int64_t>(t) * topk;
+    if (valid_len <= topk) {
+        for (int i = threadIdx.x; i < topk; i += blockDim.x) dst[i] = (i < valid_len) ? i : -1;
+        return;
+    }
+    const __half* row = scores + static_cast<int64_t>(t) * stride;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t warp_total[8];
+    __shared__ uint32_t s_chosen;
+    __shared__ uint32_t s_rem_new;
+    __shared__ uint32_t prefix_bits;
+    __shared__ uint32_t remaining_k;
+    __shared__ uint32_t write_cnt_gt;
+    __shared__ uint32_t write_cnt_eq;
+    __shared__ int32_t tmp_eq[2048];
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (tid == 0) {
+        prefix_bits = 0u;
+        remaining_k = static_cast<uint32_t>(topk);
+    }
+    __syncthreads();
+    for (int shift = 21; shift >= 0; shift -= 11) {
+        for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
+        __syncthreads();
+        uint32_t pfx = prefix_bits;
+        uint32_t pfx_mask = (shift == 21) ? 0u : (~((1u << (shift + 11)) - 1u));
+        for (int j = tid; j < valid_len; j += blockDim.x) {
+            uint32_t ord = float_to_ord(__half2float(row[j]));
+            if ((ord & pfx_mask) == pfx) {
+                uint32_t bucket = (ord >> shift) & 0x7FFu;
+                atomicAdd(&hist[bucket], 1u);
+            }
+        }
+        __syncthreads();
+        uint32_t orig[8];
+        uint32_t lsuf[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) orig[i] = hist[tid * 8 + i];
+        uint32_t run = 0;
+        #pragma unroll
+        for (int i = 7; i >= 0; --i) { run += orig[i]; lsuf[i] = run; }
+        uint32_t group_total = lsuf[0];
+        uint32_t val = group_total;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t tmp = __shfl_down_sync(0xffffffffu, val, off);
+            if (lane + off < 32) val += tmp;
+        }
+        if (lane == 0) warp_total[warp] = val;
+        __syncthreads();
+        uint32_t after_warp = 0;
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (warp + w < 8) after_warp += warp_total[warp + w];
+        }
+        uint32_t total_suffix_group = val + after_warp;
+        uint32_t after_group = total_suffix_group - group_total;
+        uint32_t rem = remaining_k;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t suffix = lsuf[i] + after_group;
+            uint32_t suffix_next = suffix - orig[i];
+            if (suffix >= rem && suffix_next < rem) {
+                s_chosen = tid * 8 + i;
+                s_rem_new = rem - suffix_next;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            prefix_bits = pfx | (s_chosen << shift);
+            remaining_k = s_rem_new;
+        }
+        __syncthreads();
+    }
+    uint32_t thresh = prefix_bits;
+    if (tid == 0) { write_cnt_gt = 0u; write_cnt_eq = 0u; }
+    __syncthreads();
+    for (int j = tid; j < valid_len; j += blockDim.x) {
+        uint32_t ord = float_to_ord(__half2float(row[j]));
+        if (ord > thresh) {
+            uint32_t pos = atomicAdd(&write_cnt_gt, 1u);
+            if (pos < static_cast<uint32_t>(topk)) dst[pos] = j;
+        } else if (ord == thresh) {
+            uint32_t pos = atomicAdd(&write_cnt_eq, 1u);
+            if (pos < static_cast<uint32_t>(topk)) tmp_eq[pos] = j;
+        }
+    }
+    __syncthreads();
+    uint32_t cnt_gt = write_cnt_gt;
+    uint32_t need_eq = (cnt_gt < static_cast<uint32_t>(topk)) ? (static_cast<uint32_t>(topk) - cnt_gt) : 0u;
+    for (uint32_t i = tid; i < need_eq; i += blockDim.x) {
+        dst[cnt_gt + i] = tmp_eq[i];
+    }
+}
+
+extern "C" void nc_select_topk_fp16(
+    const void* scores, int stride, void* topk_indices, const void* row_pos,
+    int T, int topk, void* stream)
+{
+    select_topk_radix_fp16_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(scores), stride, static_cast<int32_t*>(topk_indices),
+        static_cast<const int*>(row_pos), T, topk);
+}
+

@@ -1,0 +1,30 @@
+{
+  "backend": "cuda",
+  "batch_size": 8,
+  "elapsed_sec": 2.228587732,
+  "gpu_step_mean_us": 34821.1500625,
+  "graphs_replayed_per_step": 1.0,
+  "graphs_replayed_total": 64,
+  "host_overhead_p50_us": 0.288,
+  "host_overhead_p99_us": 0.592,
+  "launches_per_step": 0.0,
+  "mode": "plain_decode",
+  "model_id": "nemochonk-nano-95b-a7b-subframe",
+  "ms_per_token": 4.3527104140625,
+  "phase_mean_us": {},
+  "profile": false,
+  "prompt_tokens": 64,
+  "steps": 64,
+  "tokens_per_sec": 229.74190903425472,
+  "topology": {
+    "comm_transport": "none",
+    "ep_size": 1,
+    "pp_size": 1,
+    "tp_size": 1,
+    "world_size": 1
+  },
+  "total_tokens": 512,
+  "wall_step_p50_us": 34723.358,
+  "wall_step_p99_us": 35450.343,
+  "warmup": 8
+}
