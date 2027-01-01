@@ -7,8 +7,8 @@ Branch: `opt/prefill-batch2` (base `opt/prefill-batch1` @ `8958599c94e0ce4d68f82
 ## Build
 
 ```bash
-export PATH=$HOME/opt/zig-aarch64-linux-0.17.0:$HOME/nemochonk-subframe-lab/subframe/target/release:$PATH
-cd ~/nemochonk-subframe-lab/wt-prefill
+export PATH="$ZIG_DIR:$SUBFRAME_RELEASE_DIR:$PATH"
+cd "$RECIPE_WORKTREE"
 rm -rf zig-out .zig-cache
 zig build -Dsm=121 -Dnvcc=/usr/local/cuda/bin/nvcc -Doptimize=ReleaseFast
 cp zig-out/lib/libnemochonk_nano_subframe.so libnemochonk_nano_subframe.so

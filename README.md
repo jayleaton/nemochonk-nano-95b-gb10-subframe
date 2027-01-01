@@ -8,9 +8,9 @@ Support my work here: https://buymeacoffee.com/jayleaton
 
 # NemoChonk-Nano-95B-A7B on SubFrame (1× NVIDIA DGX Spark GB10)
 
-**Powered by [SubFrame](https://github.com/jayleaton/subframe) ([subframe.sh](https://subframe.sh)) — clean-room Zig + CUDA (sm_121a) standalone model core.**
+**Powered by [SubFrame](https://github.com/jayleaton/subframe) ([subframe.sh](https://subframe.sh)) — Zig + CUDA (sm_121a) standalone model core.**
 
-A clean-room Zig + CUDA implementation of **mistralai/NemoChonk-Nano-95B-A7B-Preview** built natively around SubFrame's C11 Model Core ABI (`sf_core_export_v1`, `SfCoreVtableV1`). It does not copy source files or kernels from the reference engine; the reference engine was used only as a technical reference for model architecture, tensor naming/weight layout, math/config details, and benchmark targets.
+An original Zig SubFrame core (`sf_core_export_v1`, `SfCoreVtableV1`) and custom CUDA kernels for **mistralai/NemoChonk-Nano-95B-A7B-Preview**. The reference engine was used as a technical reference for model architecture, tensor naming/weight layout, math/config details, and benchmark targets. Low-level quantization/attention helper patterns and the PCA-256 LM-head shortlist concept are attributed to MiaAI-Lab under Apache-2.0; see `NOTICE`.
 
 Target hardware: **1× NVIDIA DGX Spark (GB10, sm_121a, 128 GB)**, CUDA 13.2, Zig 0.17.0, SubFrame pinned to `bacc93dee20f7613695ee3f79427a5ff0659ab1f`.
 
@@ -31,7 +31,7 @@ All numbers below are measured from the final merged `libnemochonk_nano_subframe
 | MTP=3 | 4 | 218.23 | 54.13 | 2.953125 |
 | MTP=3 | 8 | 385.56 | 61.27 | 2.953125 |
 
-**Plain decode vs GB10 DRAM roof:** `37.08 tok/s` at batch 1 is **77.4%** of the measured GB10 weight-bound ceiling (`47.9 tok/s`, from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `111.48 tok/s`, **58.2%** of the ideal full-accept MTP3 ceiling (`191.5 tok/s`).
+**Plain decode vs GB10 DRAM roof:** `37.08 tok/s` at batch 1 is **77.4%** of the theoretical weight-bound ceiling (`47.9 tok/s`, calculated from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `111.48 tok/s`, **58.2%** of the theoretical ideal full-accept MTP3 ceiling (`191.5 tok/s`, calculated from the same measured bandwidth). These are theoretical ceilings, not measured engine throughput.
 
 ### In-process prefill (chunked, `--prefill-chunk 32768`)
 
@@ -69,6 +69,20 @@ MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, think
 | Greedy parity (MTP=3) | **8/8** exact matches (`ALL_MTP_PARITY_OK True (8/8)`) |
 | `subframe kl-eval` (decode16, 256 tokens, top-64) | `mean_kl: 0.0`, `peak_kl: 0.0`, `top1_match_rate: 1.0`, `missing_support_count: 0`, **0 NaNs** |
 
+## Precision & Quality Honesty
+
+- **Weight and activation precision:** Routed MoE weights are original MXFP4; BF16 linear projections are quantized to MXFP8 on load (Track-B style). For `M ≥ 8` (prefill and batched `c ≥ 2` decode/MTP), dense/shared linear activations are quantized to MXFP8 (Track-B style) and routed MoE activations are quantized to MXFP4 (`W4A4`). The `M < 8` decode path keeps BF16 activations (`W4A16` MoE).
+- **MTP=3 + PCA-256 shortlist:** lossless relative to the core's own full 262K LM head (`8/8` exact greedy parity plain vs MTP=3).
+- **`subframe kl-eval` (`0.0`):** self-consistency determinism (`core` vs `core`), not a cross-engine accuracy measurement.
+- **Real cross-engine KL divergence vs Mia Track A:** measured on a 256-token real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v1/cross-engine-kl-vs-mia-track-a.json`).
+
+| Path | mean KL | p95 KL | p99 KL | peak KL | top-1 match | tokens compared |
+|---|---:|---:|---:|---:|---:|---:|
+| `M < 8` decode (`W4A16` MoE) | 0.002658 | 0.01365 | 0.01611 | 0.02330 | 96.875% (248/256) | 256 |
+| `M ≥ 8` prefill/batched (`W4A4` MoE) | 1.4237 | 3.8709 | 5.2641 | 8.8863 | 54.6875% (140/256) | 256 |
+
+The `M ≥ 8` row measures the shipped prefill/batched path (MXFP8 dense/shared activations plus `W4A4` routed MoE activations) against Mia Track A's BF16-activation prefill; it is the real measured cost of that path, not a self-consistency check.
+
 ## Quick Start (3 Commands)
 
 Requirements: Zig 0.17.0, CUDA 13.2 (`nvcc`), Rust/Cargo, Git, Python 3 with `numpy` for the PCA sidecar, and a Hugging Face downloader (`hf` CLI or `huggingface_hub`).
@@ -86,7 +100,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 ./run.sh --model /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --max-context-tokens 32768 --spec-mode mtp
 ```
 
-`fetch.sh` builds the clean-room PCA-256 LM-head shortlist sidecar `sf_pca256.bin` via `scripts/build_pca_head.py`. The PCA-256 shortlist idea is credited to MiaAI-Lab (`NemoChonk-Engine`, `nc_pca256.bin`); this clean-room implementation writes the sidecar the core loads (`sf_pca256.bin`).
+`fetch.sh` builds the PCA-256 LM-head shortlist sidecar `sf_pca256.bin` via `scripts/build_pca_head.py`. The PCA-256 shortlist concept is credited to MiaAI-Lab (`NemoChonk-Engine`, `nc_pca256.bin`) under Apache-2.0 (see `NOTICE`); this implementation writes the sidecar the core loads (`sf_pca256.bin`).
 
 ## What Is In This Core
 
@@ -103,7 +117,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 
 - `src/core.zig` — SubFrame ABI vtable, slot lifecycle, step orchestration, KV/recurrent state, MTP draft/verify/rollback/catch-up, SLOT_COW.
 - `src/weights.zig`, `src/safetensors.zig` — streaming safetensors loader and on-GPU MXFP8 quantization.
-- `src/kernels/*.cu` — clean-room CUDA kernels for MXFP8/MXFP4 GEMV/GEMM, norms/wide residual, GDP conv/Householder recurrence, DSA indexer + FP8 sparse MQA, grouped MoE, LM head argmax/top-K/LSE, and MTP.
+- `src/kernels/*.cu` — custom CUDA kernels for MXFP8/MXFP4 GEMV/GEMM, norms/wide residual, GDP conv/Householder recurrence, DSA indexer + FP8 sparse MQA, grouped MoE, LM head argmax/top-K/LSE, and MTP (with Apache-2.0 attribution in `NOTICE` for referenced helper patterns).
 - `src/kernels/*_decode.cu` — decode/MTP-verify variants of the prefill kernels (attn_tc, gdp_fast, moe_mma) dispatched by row count.
 - `src/config.zig` — model geometry and hybrid block pattern.
 - `include/subframe_core.h` — SubFrame C11 ABI header.
@@ -118,7 +132,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 
 This build stands on the work of others, and their contributions are gratefully acknowledged:
 
-- **MiaAI-Lab ([@MiaAI_lab](https://x.com/MiaAI_lab))** — for [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) and [mia-ai.net/models/NemoChonk-Nano](https://mia-ai.net/models/NemoChonk-Nano). MiaAI-Lab inspired this build, pioneered NemoChonk-Nano on DGX Spark, documented the model architecture and the PCA-256 LM-head shortlist approach, and set the v1.1 benchmark target we measured against. All CUDA kernels and Zig orchestration in this repository are original clean-room implementations.
+- **MiaAI-Lab ([@MiaAI_lab](https://x.com/MiaAI_lab))** — for [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) and [mia-ai.net/models/NemoChonk-Nano](https://mia-ai.net/models/NemoChonk-Nano). MiaAI-Lab inspired this build, pioneered NemoChonk-Nano on DGX Spark, documented the model architecture and the PCA-256 LM-head shortlist approach, and set the v1.1 benchmark target we measured against. The Zig SubFrame core and custom CUDA kernels in this repository are original implementations; low-level quantization/attention helper patterns and the PCA-256 LM-head shortlist concept are attributed to MiaAI-Lab under Apache-2.0 (see `NOTICE`).
 - **Mistral AI** — for the model checkpoint [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 - **SubFrame** — [https://github.com/jayleaton/subframe](https://github.com/jayleaton/subframe) and [https://subframe.sh](https://subframe.sh), for the C11 Model Core ABI, Rust serving shell, BetterBench, and testkit.
 

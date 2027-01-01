@@ -7,7 +7,7 @@ Branch: `opt/decode-batch2` (base `f5018ef`, Phase 2a Batch 1). All receipts mea
 
 ```bash
 # Build (the target DGX Spark GB10 host, the recipe worktree)
-rm -f libnemochonk_nano_subframe.so && ZIG=~/nemochonk-subframe-lab/tools/zig/zig make
+rm -f libnemochonk_nano_subframe.so && ZIG=zig make
 
 # ABI + parity + KL self-consistency
 subframe check-abi --manifest subframe.toml --core ./libnemochonk_nano_subframe.so --json > receipts/phase2a-batch2/check-abi.json

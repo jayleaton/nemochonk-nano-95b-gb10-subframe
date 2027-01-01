@@ -7,7 +7,7 @@ Branch: `opt/integrated-decode-batch3` (merge of `opt/decode-batch2` `47e77c39` 
 
 ```bash
 # Build (the target DGX Spark GB10 host, the recipe worktree)
-rm -f libnemochonk_nano_subframe.so && ZIG=~/nemochonk-subframe-lab/tools/zig/zig make
+rm -f libnemochonk_nano_subframe.so && ZIG=zig make
 
 # ABI + parity + KL self-consistency
 subframe check-abi --manifest subframe.toml --core ./libnemochonk_nano_subframe.so --json > receipts/phase2a-batch3/check-abi.json
@@ -27,10 +27,10 @@ subframe bench-decode --manifest subframe.toml --core ./libnemochonk_nano_subfra
 python3 /tmp/long_prose_acc.py > receipts/phase2a-batch3/prose-mtp-metrics.txt 2>&1
 
 # BetterBench greedy MTP full suite (single-stream + concurrency + prefill)
-export PATH=~/nemochonk-subframe-lab/tools/bbvenv/bin:$PATH
+export PATH="$BETTERBENCH_VENV/bin:$PATH"
 subframe serve --manifest subframe.toml --core ./libnemochonk_nano_subframe.so --model ../models/NemoChonk-Nano-95B-A7B-Preview --model-name nemochonk-nano-95b-a7b-subframe --host 127.0.0.1 --port 18082 --max-batch-size 8 --max-context-tokens 32768 --spec-mode mtp --drafter none &
 subframe bench --url http://127.0.0.1:18082 --model nemochonk-nano-95b-a7b-subframe --target candidate --extra-arg=--config --extra-arg=configs/betterbench-mtp-greedy.json --extra-arg=--no-html --out /tmp/betterbench-b3-final-raw.json
-PYTHONPATH=~/nemochonk-subframe-lab/subframe/testkit/src python3 scripts/make_bench_receipt.py --raw /tmp/betterbench-b3-final-raw.json --model nemochonk-nano-95b-a7b-subframe --target candidate --receipt receipts/phase2a-batch3/bench.json
+PYTHONPATH="$SUBFRAME_DIR/testkit/src" python3 scripts/make_bench_receipt.py --raw /tmp/betterbench-b3-final-raw.json --model nemochonk-nano-95b-a7b-subframe --target candidate --receipt receipts/phase2a-batch3/bench.json
 
 # nsys decode-kernel profiles (MTP c1 and c8, 8 steps isolated by steps=1 vs steps=9 subtraction)
 # (top-15 tables in nsys-top15-mtp-c1.txt / nsys-top15-mtp-c8.txt)
