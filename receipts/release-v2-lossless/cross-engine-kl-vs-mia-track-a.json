@@ -1,0 +1,241 @@
+{
+  "receipt": "cross-engine-kl-vs-mia-track-a",
+  "release": "release/v2-lossless",
+  "date": "2027-01-02",
+  "hardware": "1x NVIDIA DGX Spark GB10 (sm_121a, 128 GB unified memory)",
+  "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "reference_engine": {
+    "name": "MiaAI-Lab/NemoChonk-Engine",
+    "version": "v1.1",
+    "path": "Track A",
+    "precision": "BF16 activations; MXFP8 weights for GDP/trunk/LM head; MXFP4 routed experts; BF16 latent projections, norms, gates, conv weights, and embeddings",
+    "settings": {
+      "NC_DENSE_PREFILL_MX8": 0,
+      "NC_MOE_PREFILL_QMMA": 0,
+      "NC_KV_PAGED": 0,
+      "mtp_steps": 0,
+      "max_seq_len": 4096,
+      "max_batch_tokens": 512,
+      "max_slots": 1,
+      "gdp_quant": "mxfp8",
+      "lm_head_quant": "mxfp8",
+      "trunk_quant": "mxfp8",
+      "latent_quant": "bf16"
+    }
+  },
+  "candidate_engine": {
+    "name": "nemochonk-nano-95b-a7b-subframe",
+    "library": "libnemochonk_nano_subframe.so",
+    "binary_sha256": "d14c4cd83bd8593ae3595d293ffd517eaf3e4ffe2525b47dd8e0ce168f82f8a7",
+    "commit_sha": "f4a1db679a992f188d9257a4d957d8bc2cc7567b",
+    "abi": "sf_core_export_v1 / SfCoreVtableV1",
+    "settings": {
+      "max_seq_len": 1024,
+      "max_batch_slots": 1,
+      "top_k": 64,
+      "activations": "BF16 throughout (dense/shared/trunk/LM head/MTP)",
+      "dense_shared_trunk_lm_head_weights": "MXFP8-quantized on load, stored as BF16 copies for BF16 cuBLASLt GEMMs",
+      "routed_experts_moe": "W4A16 (BF16 activations x MXFP4 weights dequantized to BF16, BF16 MMA, FP32 assign_out/reduce)",
+      "mtp_layer_moe": "W4A16",
+      "verify_replay": "slow path for total verify rows <= 16; fast W4A16 path for > 16",
+      "attention": "TC BF16 for prefill; scalar BF16 for decode/verify"
+    }
+  },
+  "evaluation": {
+    "text_chars": 1822,
+    "text_sha256": "272a58f89bde7810bbb7f41fbbabe31f4e406e384f39488b578f211f3d1a9165",
+    "total_tokens_available": 356,
+    "tokens_compared": 256,
+    "tokenizer": "Tekken v15 (mistral_common)",
+    "token_ids": []
+  },
+  "method": {
+    "reference_logits": "Compiled a probe against the reference engine's public NemoChonkEngine::forward_trunk + launch_linear_f32_out, with NC_DENSE_PREFILL_MX8=0, NC_MOE_PREFILL_QMMA=0, NC_KV_PAGED=0, mtp_steps=0. Ran the 256-token sequence in one forward pass and computed top-64 logits plus full-vocab log-sum-exp in float64.",
+    "candidate_decode": "Loaded libnemochonk_nano_subframe.so through the C11 ABI, created one slot, and ran 256 sequential SF_STEP_DECODE steps (M=1, BF16 activations, W4A16 MoE) with SF_STEP_FLAG_RETURN_TOPK and top_k=64 at positions 0..255.",
+    "candidate_boundary": "Created M slots (M=7, 8, 9), prefilled each slot with its prefix, then ran one batched SF_STEP_DECODE with SF_STEP_FLAG_RETURN_TOPK and top_k=64. M=7/8/9 use the slow BF16-activation W4A16 path.",
+    "candidate_prefill": "Created one slot and ran one SF_STEP_PREFILL with SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS and top_k=64 over all 256 tokens in a single M=256 pass (BF16 activations, BF16-stored MXFP8 weights, W4A16 MoE, TC BF16 attention).",
+    "candidate_mtp_verify": "Created c slots and ran SF_STEP_VERIFY_REPLAY with SF_STEP_FLAG_RETURN_TOPK and top_k=64. The 256-position full-prefix regime resets each slot and prefills the full prefix before each 4-row verify step; the chunked-prefix regime advances the prefix between verify steps via slot_commit_batch. Verify and replay dispatch use the slow BF16-activation W4A16 path for total verify rows <= 16 and the fast W4A16 path for > 16. c=2 is a single 8-row verify step.",
+    "kl_estimator": "Same fail-closed float64 top-K truncated KL estimator as subframe kl-eval: topk_truncated_kl_approx, fallback policy cand_min_log_prob_minus_2, direction KL(P_mia_trackA || P_subframe), top_k=64.",
+    "commands": [
+      "cd kl-probe",
+      "./mia_logits_probe ../models/NemoChonk-Nano-95B-A7B-Preview tokens.txt mia_trackA_logits.json 64",
+      "/tmp/probe_regimes ../wt-maxq-w4a8/libnemochonk_nano_subframe.so ../models/NemoChonk-Nano-95B-A7B-Preview tokens.txt regimes 64",
+      "python3 compute_kl.py (summarize each regime against mia_trackA_logits.json)"
+    ]
+  },
+  "results": {
+    "test_a_decode_m_lt_8_w4a16": {
+      "label": "decode_m1",
+      "tokens_compared": 256,
+      "top_k": 64,
+      "mean_kl": 0.002658284433697265,
+      "p50_kl": 0.0008577507088665617,
+      "p95_kl": 0.013649637984938694,
+      "p99_kl": 0.01611459193786714,
+      "peak_kl": 0.023297822984296092,
+      "min_kl": 1.6836367319464995e-08,
+      "top1_match_rate": 0.96875,
+      "top1_matches": 248,
+      "missing_support_count": 437,
+      "missing_support_mean": 1.70703125,
+      "nan_count": 0
+    },
+    "boundary_m7_slow_path": {
+      "label": "boundary_m7",
+      "tokens_compared": 7,
+      "top_k": 64,
+      "mean_kl": 0.0006879109021945446,
+      "p50_kl": 0.0003470333254431703,
+      "p95_kl": 0.001685393689869896,
+      "p99_kl": 0.001685393689869896,
+      "peak_kl": 0.001685393689869896,
+      "min_kl": 4.2875815345352566e-05,
+      "top1_match_rate": 1.0,
+      "top1_matches": 7,
+      "missing_support_count": 5,
+      "missing_support_mean": 0.7142857142857143,
+      "nan_count": 0
+    },
+    "boundary_m8_slow_path": {
+      "label": "boundary_m8",
+      "tokens_compared": 8,
+      "top_k": 64,
+      "mean_kl": 0.0009714794663685223,
+      "p50_kl": 0.0008626348846558904,
+      "p95_kl": 0.0029563114681709704,
+      "p99_kl": 0.0029563114681709704,
+      "peak_kl": 0.0029563114681709704,
+      "min_kl": 4.292314630284356e-05,
+      "top1_match_rate": 1.0,
+      "top1_matches": 8,
+      "missing_support_count": 6,
+      "missing_support_mean": 0.75,
+      "nan_count": 0
+    },
+    "boundary_m9_slow_path": {
+      "label": "boundary_m9",
+      "tokens_compared": 9,
+      "top_k": 64,
+      "mean_kl": 0.0008761547705750879,
+      "p50_kl": 0.0003469868816735461,
+      "p95_kl": 0.0029563114681709704,
+      "p99_kl": 0.0029563114681709704,
+      "peak_kl": 0.0029563114681709704,
+      "min_kl": 4.292314630284356e-05,
+      "top1_match_rate": 1.0,
+      "top1_matches": 9,
+      "missing_support_count": 6,
+      "missing_support_mean": 0.6666666666666666,
+      "nan_count": 0
+    },
+    "test_b_prefill_m_ge_8_w4a16": {
+      "label": "prefill_m256",
+      "tokens_compared": 256,
+      "top_k": 64,
+      "mean_kl": 0.0033273128825034837,
+      "p50_kl": 0.0013271030424701939,
+      "p95_kl": 0.0124658222326277,
+      "p99_kl": 0.02882957604959864,
+      "peak_kl": 0.03556773311353542,
+      "min_kl": 0.0,
+      "top1_match_rate": 0.9765625,
+      "top1_matches": 250,
+      "missing_support_count": 506,
+      "missing_support_mean": 1.9765625,
+      "nan_count": 0
+    },
+    "mtp_verify_256_fullprefix": {
+      "label": "mtp_verify_256_fullprefix",
+      "tokens_compared": 256,
+      "top_k": 64,
+      "mean_kl": 0.0030424413804630386,
+      "p50_kl": 0.0011073977875273079,
+      "p95_kl": 0.01276151507514711,
+      "p99_kl": 0.017508447201223496,
+      "peak_kl": 0.04643100215329419,
+      "min_kl": 0.0,
+      "top1_match_rate": 0.98046875,
+      "top1_matches": 251,
+      "missing_support_count": 517,
+      "missing_support_mean": 2.01953125,
+      "nan_count": 0
+    },
+    "mtp_verify_256_chunked_prefix": {
+      "label": "mtp_verify_256",
+      "tokens_compared": 256,
+      "top_k": 64,
+      "mean_kl": 0.0024431919523434475,
+      "p50_kl": 0.0008586813517867561,
+      "p95_kl": 0.010246380888598899,
+      "p99_kl": 0.01683336815942337,
+      "peak_kl": 0.03206683567199873,
+      "min_kl": 0.0,
+      "top1_match_rate": 0.98828125,
+      "top1_matches": 253,
+      "missing_support_count": 438,
+      "missing_support_mean": 1.7109375,
+      "nan_count": 0
+    },
+    "mtp_verify_c2": {
+      "label": "mtp_verify_c2",
+      "tokens_compared": 8,
+      "top_k": 64,
+      "mean_kl": 0.0009714794663685223,
+      "p50_kl": 0.0008626348846558904,
+      "p95_kl": 0.0029563114681709704,
+      "p99_kl": 0.0029563114681709704,
+      "peak_kl": 0.0029563114681709704,
+      "min_kl": 4.292314630284356e-05,
+      "top1_match_rate": 1.0,
+      "top1_matches": 8,
+      "missing_support_count": 6,
+      "missing_support_mean": 0.75,
+      "nan_count": 0
+    }
+  },
+  "quality_gate": {
+    "m_lt_8_decode": {
+      "mean_kl_lt_0.01": true,
+      "p99_kl_lt_0.05": true,
+      "top1_ge_0.96": true,
+      "passed": true
+    },
+    "m_ge_8_prefill": {
+      "mean_kl_lt_0.01": true,
+      "p99_kl_lt_0.05": true,
+      "top1_ge_0.96": true,
+      "passed": true
+    },
+    "boundary_m7_m8_m9": {
+      "passed": true
+    },
+    "mtp_verify_fullprefix_256": {
+      "mean_kl_lt_0.01": true,
+      "p99_kl_lt_0.05": true,
+      "top1_ge_0.96": true,
+      "passed": true
+    },
+    "mtp_verify_chunked_prefix_256": {
+      "mean_kl_lt_0.01": true,
+      "p99_kl_lt_0.05": true,
+      "top1_ge_0.96": true,
+      "passed": true
+    },
+    "mtp_verify_c2": {
+      "mean_kl_lt_0.01": true,
+      "p99_kl_lt_0.05": true,
+      "top1_ge_0.96": true,
+      "passed": true
+    }
+  },
+  "notes": [
+    "All regimes use BF16 activations throughout, matching Mia Track A's BF16 activations.",
+    "Dense/shared/trunk/LM-head weights are MXFP8-quantized on load (same effective precision as Mia Track A) and stored as BF16 copies for BF16 cuBLASLt GEMMs.",
+    "Routed MoE uses W4A16: BF16 activations x MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA, FP32 assign_out and FP32 reduce_topk.",
+    "MTP layer MoE uses W4A16; slot_commit_batch replay uses the slow path for total verify rows <= 16 and the fast W4A16 path for > 16.",
+    "Prefill uses the TC BF16 attention kernel; decode/verify uses the scalar BF16 attention kernel.",
+    "0 NaNs; top-64 logits; direction KL(P_mia_trackA || P_subframe); same fail-closed float64 topk_truncated_kl_approx estimator as subframe kl-eval.",
+    "subframe kl-eval (0.0) is self-consistency determinism (core vs core), not this cross-engine measurement.",
+    "Candidate binary sha256 and commit sha are recorded in candidate_engine."
+  ]
+}

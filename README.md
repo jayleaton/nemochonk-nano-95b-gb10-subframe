@@ -22,43 +22,45 @@ All numbers below are measured from the final merged `libnemochonk_nano_subframe
 
 | Mode | Batch | tok/s | step ms | mean tok/slot-step |
 |---|---:|---:|---:|---:|
-| plain decode | 1 | 36.80 | 27.14 | 1.000 |
-| plain decode | 2 | 70.80 | 28.27 | 1.000 |
-| plain decode | 4 | 129.40 | 30.91 | 1.000 |
-| plain decode | 8 | 182.70 | 43.79 | 1.000 |
-| MTP=3 | 1 | 107.90 | 36.49 | 3.9375 |
-| MTP=3 | 2 | 75.80 | 57.75 | 2.1875 |
-| MTP=3 | 4 | 122.80 | 68.43 | 2.1015625 |
-| MTP=3 | 8 | 220.40 | 76.28 | 2.1015625 |
+| plain decode | 1 | 37.02 | 27.01 | 1.000 |
+| plain decode | 2 | 70.60 | 28.33 | 1.000 |
+| plain decode | 4 | 128.97 | 31.01 | 1.000 |
+| plain decode | 8 | 166.01 | 48.19 | 1.000 |
+| MTP=3 | 1 | 107.27 | 36.71 | 3.9375 |
+| MTP=3 | 2 | 146.16 | 53.88 | 3.9375 |
+| MTP=3 | 4 | 175.65 | 89.67 | 3.9375 |
+| MTP=3 | 8 | 348.50 | 83.21 | 3.625 |
 
-**Plain decode vs GB10 DRAM roof:** `36.80 tok/s` at batch 1 is **76.8%** of the theoretical weight-bound ceiling (`47.9 tok/s`, calculated from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `107.90 tok/s`, **56.3%** of the theoretical ideal full-accept MTP3 ceiling (`191.5 tok/s`, calculated from the same measured bandwidth). These are theoretical ceilings, not measured engine throughput.
+**Plain decode vs GB10 DRAM roof:** `37.02 tok/s` at batch 1 is **77.3%** of the theoretical weight-bound ceiling (`47.9 tok/s`, calculated from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `107.27 tok/s`, **56.0%** of the theoretical ideal full-accept MTP3 ceiling (`191.5 tok/s`, calculated from the same measured bandwidth). These are theoretical ceilings, not measured engine throughput.
 
 ### In-process prefill (chunked, `--prefill-chunk 32768`)
 
 | Prompt tokens | tok/s | TTFT ms | MiaAI-Lab v1.1 tok/s | Delta vs Mia v1.1 |
 |---:|---:|---:|---:|---:|
-| 2,048 | 3,663.80 | 559.0 | n/a | n/a |
-| 4,096 | 4,357.00 | 940.1 | 5,464.0 | -20.3% |
-| 8,192 | 4,840.60 | 1,692.4 | 5,739.3 | -15.7% |
-| 16,384 | 5,011.80 | 3,269.1 | 5,420.3 | -7.5% |
-| 32,768 | 5,044.60 | 6,495.7 | 5,612.5 | -10.1% |
-| 65,536 | 4,835.00 | 13,554.5 | 5,175.6 | -6.6% |
-| 131,072 | 4,379.40 | 29,929.2 | 5,057.1 | -13.4% |
-| 262,144 | 3,699.10 | 70,867.0 | 4,852.5 | -23.8% |
+| 2,048 | 2,887.82 | 709.2 | n/a | n/a |
+| 4,096 | 3,525.85 | 1,161.7 | 5,464.0 | -35.5% |
+| 8,192 | 3,975.01 | 2,060.9 | 5,739.3 | -30.7% |
+| 16,384 | 4,166.94 | 3,931.9 | 5,420.3 | -23.1% |
+| 32,768 | 4,205.02 | 7,792.6 | 5,612.5 | -25.1% |
+| 65,536 | 3,967.86 | 16,516.7 | 5,175.6 | -23.3% |
+| 131,072 | 3,451.55 | 37,974.8 | 5,057.1 | -31.7% |
+| 262,144 | 2,719.51 | 96,393.9 | 4,852.5 | -44.0% |
 
-64K, 128K, and 256K complete with `MAX_CHUNK_ROWS=32768` (2, 4, and 8 chunks). MiaAI-Lab v1.1 4K/8K/32K values are engine-side medians from the reference benchmark; 16K/64K/128K/256K are MiaAI-Lab v1.1 public sparkDash medians from the MiaAI-Lab CHANGELOG. These prefill numbers use the lossless `W4A16` routed MoE required by the `M ≥ 8` quality gate; they are below MiaAI-Lab v1.1's `W4A4` prefill targets at every size. The speed trade-off is deliberate: the lossless path passes the cross-engine KL gate, while the faster `W4A4`/`W4A8` paths did not.
+64K, 128K, and 256K complete with `MAX_CHUNK_ROWS=32768` (2, 4, and 8 chunks). MiaAI-Lab v1.1 4K/8K/32K values are engine-side medians from the reference benchmark; 16K/64K/128K/256K are MiaAI-Lab v1.1 public sparkDash medians from the MiaAI-Lab CHANGELOG. These prefill numbers use BF16 activations, MXFP8/MXFP4 weights, and the lossless `W4A16` routed MoE required by the `M ≥ 8` quality gate; they are below MiaAI-Lab v1.1's `W4A4` prefill targets at every size. The deterministic MoE scatter and top-k selection required for bit-reproducible hot/cold KV parity add overhead at long context. The speed trade-off is deliberate: the precision-matched path passes the cross-engine KL gate and the RC precision matrix, while the faster `W4A4`/`W4A8` paths did not.
 
 ### Comparison vs MiaAI-Lab/NemoChonk-Engine v1.1 (decode)
 
-MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, thinking on, 512K context): **76.4 / 127.4 / 204.8 / 307.3 tok/s** at concurrency 1/2/4/8. Our in-process greedy MTP=3 numbers are **107.9 / 75.8 / 122.8 / 220.4 tok/s** at batch 1/2/4/8. Batch 1 beats Mia's c1 target; batches 2/4/8 are below Mia's targets because the lossless `W4A16` verify path replaces the faster lossy `W4A4` path for `M ≥ 8` (and the synthetic bench prompt's MTP acceptance drops under the more accurate target logits). The comparison is not apples-to-apples on sampling vs greedy; the in-process MTP numbers are the head-to-head MTP scaling measurement. Quality was prioritized over speed here.
+MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, thinking on, 512K context): **76.4 / 127.4 / 204.8 / 307.3 tok/s** at concurrency 1/2/4/8. Our in-process greedy MTP=3 numbers are **107.27 / 146.16 / 175.65 / 348.50 tok/s** at batch 1/2/4/8. Batches 1, 2, and 8 beat Mia's targets; batch 4 is 14.2% below Mia's c4 target. The comparison is not apples-to-apples on sampling vs greedy; the in-process MTP numbers are the head-to-head MTP scaling measurement. Quality was prioritized over speed here.
 
 ### Cold boot and SLOT_COW prefix cache
 
 `recipe_testkit cold-warm` verdict: **PASS**.
 
-- Cold boot: **22.040 s** from process start to `/health` 200 (trunk + MTP weights; the trunk-only prefill-batch3 build measured ~15.0 s).
-- Cold request: 3,141 prompt tokens, cached 0, TTFT **0.8561 s**, prefill **3,668.83 tok/s**, decode **31.41 tok/s**.
-- Warm request: 3,141 cached tokens reused via `SLOT_COW`, TTFT **0.2306 s**, decode **30.98 tok/s**, **3.712× TTFT speedup**.
+- Cold boot: **31.058 s** from process start to `/health` 200 (trunk + MTP weights; the BF16 weight copies add load time).
+- Cold request: 3,147 prompt tokens, cached 0, TTFT **0.9532 s**, prefill **3,301.42 tok/s**, decode **31.04 tok/s**.
+- Warm request: 3,147 cached tokens reused via `SLOT_COW`, TTFT **0.2458 s**, decode **31.06 tok/s**, **3.878× TTFT speedup**.
+
+Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 
 ### Quality and parity gates
 
@@ -68,33 +70,46 @@ MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, think
 | Greedy parity (plain decode) | **8/8** exact matches (`ALL_PARITY_OK True`) |
 | Greedy parity (MTP=3) | **8/8** exact matches (`ALL_MTP_PARITY_OK True (8/8)`) |
 | Cross-engine KL vs Mia Track A, `M < 8` decode | mean KL **0.002658** (< 0.01), top-1 **96.875%** (≥ 96%) — **PASS** |
-| Cross-engine KL vs Mia Track A, `M ≥ 8` prefill | mean KL **0.007954** (< 0.01), p99 **0.041136** (< 0.05), top-1 **96.094%** (≥ 96%) — **PASS** |
-| Cross-engine KL vs Mia Track A, boundary M=7/8/9 | all pass (mean KL ≤ 0.009745, p99 ≤ 0.022123, top-1 100%) — **PASS** |
-| Cross-engine KL vs Mia Track A, MTP verify (256 positions, full-prefix) | mean KL **0.007836**, p99 **0.040164**, top-1 **97.656%** — **PASS** |
-| Cross-engine KL vs Mia Track A, MTP verify (256 positions, chunked-prefix) | mean KL **0.006015**, p99 **0.030384**, top-1 **96.875%** — **PASS** |
+| Cross-engine KL vs Mia Track A, `M ≥ 8` prefill | mean KL **0.003327** (< 0.01), p99 **0.028830** (< 0.05), top-1 **97.656%** (≥ 96%) — **PASS** |
+| Cross-engine KL vs Mia Track A, boundary M=7/8/9 | all pass (mean KL ≤ 0.000971, p99 ≤ 0.002956, top-1 100%) — **PASS** |
+| Cross-engine KL vs Mia Track A, MTP verify (256 positions, full-prefix) | mean KL **0.003042**, p99 **0.017508**, top-1 **98.047%** — **PASS** |
+| Cross-engine KL vs Mia Track A, MTP verify (256 positions, chunked-prefix) | mean KL **0.002443**, p99 **0.016833**, top-1 **98.828%** — **PASS** |
 | `subframe kl-eval` (decode16, 256 tokens, top-64) | `mean_kl: 0.0`, `peak_kl: 0.0`, `top1_match_rate: 1.0`, `missing_support_count: 0`, **0 NaNs** |
+
+### Release-candidate gate (`scripts/rc-gate.sh`)
+
+`scripts/rc-gate.sh` runs the official SubFrame RC gate end-to-end against this checkout (no hardcoded private paths or hostnames; all defaults are relative to the checkout and overridable by flags or environment variables). Receipts are in `receipts/release-v2-lossless/`.
+
+| RC gate step | Result |
+|---|---|
+| `subframe kl-eval --release-matrix` | **PASS**, 10/10 regimes, `kl_verdict=PRECISION_MATCHED`; mean KL 0.00277, p99 0.02479, peak 0.03291, top-1 98.047% over 2,560 positions |
+| `subframe gate --release-candidate --kl-receipt` | **PASS**, 13/13 checks: hashes, cache_parity, long_context, nondeterminism, canary, mmlu (181/200), grounded (17/17 right, 0 fabricated), tools (8/8), readiness (3/3), image_prefix_cache, cold_warm, coding_acceptance (4/4), kl_eval |
+| `subframe bench-decode --verify-kl-receipt` | **PASS**, `quality_join_verified: true` |
+| `recipe_testkit publish-check --history` | **PASS** |
+
+RC gate cold-warm check: cold TTFT 0.9791 s, warm TTFT 0.2667 s, speedup 3.671×, warm cached 3,144 tokens, warm decode 44.12 tok/s.
 
 ## Precision & Quality Honesty
 
-- **Weight and activation precision:** Routed MoE weights are original MXFP4; BF16 linear projections are quantized to MXFP8 on load (Track-B style). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared linear activations remain MXFP8. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use `W4A16`. The `M < 8` decode path uses the exact decode path with `W4A16` MoE.
+- **Weight and activation precision:** Routed MoE weights are original MXFP4; dense/shared/trunk/LM-head weights are quantized to MXFP8 on load (same effective precision as Mia Track A). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared/trunk/LM-head activations are BF16 (matching Mia Track A's BF16 activations); the MXFP8-quantized weights are stored as BF16 copies for the BF16 cuBLASLt GEMMs, preserving the same MXFP8 weight precision. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use BF16 activations and `W4A16` MoE. The `M < 8` decode path uses BF16 activations and `W4A16` MoE.
 - **Why not `W4A8` or `W4A4`:** `W4A4` failed the `M ≥ 8` gate badly (mean KL 1.4237, top-1 54.69%). `W4A8` (FP8 activations × FP4 weights, `mxf8f6f4` MMA) was faster but failed the gate (mean KL 0.01202, p99 0.0753, top-1 93.75%); the hybrid BF16 w1 + `W4A8` w2 variant also failed p99 (0.0562). `W4A16` is the precision-matched path that passes every gate.
-- **Speed trade-off:** `W4A16` BF16 MMA is slower than MiaAI-Lab v1.1's `W4A4` prefill path; prefill is 7.5–23.8% below Mia's published numbers and MTP batches 2/4/8 are below Mia's targets. This is the deliberate cost of not compromising on lossless quality.
+- **Speed trade-off:** BF16 activations with `W4A16` BF16 MMA are slower than MiaAI-Lab v1.1's MXFP8-activation/`W4A4` prefill path; prefill is 23.1–44.0% below Mia's published numbers, and MTP batch 4 is 14.2% below Mia's c4 target (batches 1, 2, and 8 beat Mia). Deterministic MoE scatter and top-k selection add overhead at long context. This is the deliberate cost of not compromising on precision or determinism.
 - **MTP=3 + PCA-256 shortlist:** lossless relative to the core's own full 262K LM head (`8/8` exact greedy parity plain vs MTP=3).
 - **`subframe kl-eval` (`0.0`):** self-consistency determinism (`core` vs `core`), not a cross-engine accuracy measurement.
-- **Real cross-engine KL divergence vs Mia Track A:** measured across every dispatch regime on a 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v1/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded).
+- **Real cross-engine KL divergence vs Mia Track A:** measured across every dispatch regime on a 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v2-lossless/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded).
 
 | Regime | mean KL | p95 KL | p99 KL | peak KL | top-1 match | tokens compared |
 |---|---:|---:|---:|---:|---:|---:|
 | `M=1` decode (`W4A16`) | 0.002658 | 0.01365 | 0.01612 | 0.02330 | 96.875% (248/256) | 256 |
 | Boundary `M=7` (slow path) | 0.000688 | 0.001685 | 0.001685 | 0.001685 | 100% (7/7) | 7 |
-| Boundary `M=8` (fast `W4A16`) | 0.009745 | 0.022123 | 0.022123 | 0.022123 | 100% (8/8) | 8 |
-| Boundary `M=9` (fast `W4A16`) | 0.009187 | 0.022123 | 0.022123 | 0.022123 | 100% (9/9) | 9 |
-| `M=256` prefill (`W4A16`) | 0.007954 | 0.02556 | 0.04114 | 0.11152 | 96.094% (246/256) | 256 |
-| MTP verify 256, full-prefix (`W4A16`) | 0.007836 | 0.02885 | 0.04016 | 0.07670 | 97.656% (250/256) | 256 |
-| MTP verify 256, chunked-prefix (`W4A16`) | 0.006015 | 0.01966 | 0.03038 | 0.13516 | 96.875% (248/256) | 256 |
-| MTP verify `c=2` (8-row single step) | 0.010748 | 0.023758 | 0.023758 | 0.023758 | 100% (8/8) | 8 |
+| Boundary `M=8` (slow path) | 0.000971 | 0.002956 | 0.002956 | 0.002956 | 100% (8/8) | 8 |
+| Boundary `M=9` (slow path) | 0.000876 | 0.002956 | 0.002956 | 0.002956 | 100% (9/9) | 9 |
+| `M=256` prefill (`W4A16`, BF16 activations) | 0.003327 | 0.01247 | 0.02883 | 0.03557 | 97.656% (250/256) | 256 |
+| MTP verify 256, full-prefix (`W4A16`) | 0.003042 | 0.01276 | 0.01751 | 0.04643 | 98.047% (251/256) | 256 |
+| MTP verify 256, chunked-prefix (`W4A16`) | 0.002443 | 0.01025 | 0.01683 | 0.03207 | 98.828% (253/256) | 256 |
+| MTP verify `c=2` (8-row single step) | 0.000971 | 0.002956 | 0.002956 | 0.002956 | 100% (8/8) | 8 |
 
-The `M ≥ 8` rows measure the shipped prefill/batched path (MXFP8 dense/shared activations plus `W4A16` routed MoE) against Mia Track A's BF16-activation prefill; they are the real measured cost of that path, not a self-consistency check. The 8-row `c=2` single-step sample has mean KL 0.010748 (slightly above 0.01) but the 256-position MTP verification regimes pass the gate.
+The `M ≥ 8` rows measure the shipped prefill/batched path (BF16 activations, MXFP8 dense/shared weights, and `W4A16` routed MoE) against Mia Track A's BF16-activation prefill; they are the real measured cost of that path, not a self-consistency check. All 256-position regimes pass the quality gate; the 8-row `c=2` single-step sample also passes.
 
 ## Quick Start (3 Commands)
 
@@ -122,7 +137,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 - **Vocabulary 262,144; hidden 3,072; max context 1,048,576** (core KV allocation follows requested `max_seq_len`).
 - **Weights:** MXFP8 (block-32 UE8M0) for GDP/SMQA/dense/shared/LM-head projections; MXFP4 (block-32 UE8M0) for routed experts; BF16 for norms, gates, latent projections, conv weights, and embeddings.
 - **MTP=3 in-model draft head** with PCA-256 LM-head shortlist, exact greedy verify/accept/rollback/catch-up, and `SLOT_COW` full-prefix slot cloning.
-- **Dual-path kernel dispatch:** prefill and MTP verify use the fast path (GDP Householder algebraic expansion, `attn_tc.cu` Q/P swizzle, coalesced `dsa_score_tc`, and the `W4A16` routed MoE kernel with BM=96, BN=128, KSTAGE=64, BF16 MMA, FP32 reduce); the `M < 8` decode path uses the exact decode path with `W4A16` MoE. `slot_commit_batch` replay uses the fast `W4A16` path so verify state stays lossless.
+- **Dual-path kernel dispatch:** prefill uses the fast path (GDP Householder algebraic expansion, `attn_tc.cu` Q/P swizzle, coalesced `dsa_score_tc`, BF16 activations with BF16-stored MXFP8 weights via cuBLASLt, TC BF16 attention, and the `W4A16` routed MoE kernel with BM=96, BN=128, KSTAGE=64, BF16 MMA, FP32 reduce). Decode/verify use the slow BF16-activation `W4A16` path for `M <= 16` and the fast path for `M > 16`; `slot_commit_batch` replay chooses fast or slow from the total verify rows so verify state stays lossless.
 - **Long context:** `MAX_CHUNK_ROWS=32768`, `MAX_ROWS=33024`, 64K/128K/256K prefill verified.
 - **Branchless `float_to_ue8m0_ceil`** in `common.cuh`.
 
@@ -139,7 +154,8 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 - `setup.sh`, `fetch.sh`, `run.sh` — 3-command public quick start.
 - `scripts/` — tokenizer, PCA sidecar, and receipt helpers.
 - `tests/` — plain and MTP=3 greedy parity tests.
-- `receipts/release-v1/` — verified receipts for this release.
+- `receipts/release-v1/` — verified receipts for the previous release.
+- `receipts/release-v2-lossless/` — verified receipts for this lossless release, including the RC gate receipts (`kl_rc_receipt.json`, `gate_rc.json`, `bench_decode_rc.json`, `mia_ref_logits.json`, `gates/hashes.json`, `tokens.json`, `tokens.txt`) and the cross-engine KL receipt.
 
 ## Credits & Acknowledgments
 
