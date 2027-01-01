@@ -10,56 +10,56 @@ __global__ void sigmoid_bias_topk_kernel(
     int t = blockIdx.x;
     if (t >= T) return;
     __shared__ float s_scores[512];
-    __shared__ float s_keys[512];
     __shared__ int32_t s_ids[16];
     __shared__ float s_wts[16];
-    __shared__ float s_best_val[4];
-    __shared__ int32_t s_best_idx[4];
-    const float* row = logits + static_cast<int64_t>(t) * num_experts;
-    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
-        float lg = row[e];
+    __shared__ float s_best_val[16];
+    __shared__ int32_t s_best_idx[16];
+    __shared__ int32_t s_sel_id;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float key = -FLT_MAX;
+    int id = 0x7FFFFFFF;
+    if (tid < num_experts) {
+        float lg = logits[static_cast<int64_t>(t) * num_experts + tid];
         float sc = sigmoidf(lg);
-        s_scores[e] = sc;
-        s_keys[e] = (bias_in_logit_space ? lg : sc) + router_bias[e];
+        s_scores[tid] = sc;
+        key = (bias_in_logit_space ? lg : sc) + router_bias[tid];
+        id = tid;
     }
-    __syncthreads();
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
     for (int k = 0; k < top_k; ++k) {
-        float best_v = -FLT_MAX;
-        int32_t best_i = 0x7FFFFFFF;
-        for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
-            float kv = s_keys[e];
-            if (kv > best_v || (kv == best_v && e < best_i)) { best_v = kv; best_i = e; }
-        }
+        float bv = key;
+        int bi = id;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) { s_best_val[warp] = best_v; s_best_idx[warp] = best_i; }
+        if (lane == 0) { s_best_val[warp] = bv; s_best_idx[warp] = bi; }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float bv = s_best_val[0];
-            int32_t bi = s_best_idx[0];
-            for (int w = 1; w < 4; ++w) {
-                if (s_best_val[w] > bv || (s_best_val[w] == bv && s_best_idx[w] < bi)) {
-                    bv = s_best_val[w]; bi = s_best_idx[w];
+        if (tid == 0) {
+            float best_v = s_best_val[0];
+            int best_i = s_best_idx[0];
+            for (int w = 1; w < 16; ++w) {
+                if (s_best_val[w] > best_v || (s_best_val[w] == best_v && s_best_idx[w] < best_i)) {
+                    best_v = s_best_val[w]; best_i = s_best_idx[w];
                 }
             }
-            if (bi < 0 || bi >= num_experts) {
+            if (best_i < 0 || best_i >= num_experts) {
                 s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
                 s_wts[k] = 0.0f;
+                s_sel_id = -1;
             } else {
-                s_ids[k] = bi;
-                s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
-                s_keys[bi] = -FLT_MAX;
+                s_ids[k] = best_i;
+                s_wts[k] = isfinite(s_scores[best_i]) ? s_scores[best_i] : 0.0f;
+                s_sel_id = best_i;
             }
         }
         __syncthreads();
+        if (tid == s_sel_id) key = -FLT_MAX;
     }
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         float sum_w = 0.0f;
         for (int k = 0; k < top_k; ++k) sum_w += s_wts[k];
         float inv_sum = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
@@ -74,7 +74,7 @@ extern "C" void nc_sigmoid_bias_topk(
     const void* logits, const void* router_bias, void* topk_ids, void* topk_weights,
     int T, int num_experts, int top_k, float routed_scale, int bias_in_logit_space, void* stream)
 {
-    sigmoid_bias_topk_kernel<<<T, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+    sigmoid_bias_topk_kernel<<<T, 512, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const float*>(logits), static_cast<const float*>(router_bias),
         static_cast<int32_t*>(topk_ids), static_cast<float*>(topk_weights),
         T, num_experts, top_k, routed_scale, bias_in_logit_space);
@@ -418,13 +418,13 @@ extern "C" void nc_moe_w1_grouped(
 {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     dim3 grid((hidden_dim + 63) / 64, max_active);
-    if (T <= 8) {
+    if (T <= 1) {
         moe_w1_decode_reg_kernel<1><<<grid, 256, 0, st>>>(
             static_cast<const bf16*>(x_latent), static_cast<const uint8_t*>(w1_data),
             static_cast<const uint8_t*>(w1_scale), static_cast<const uint32_t*>(group_token),
             static_cast<const uint32_t*>(offsets), static_cast<const int32_t*>(active_experts),
             static_cast<bf16*>(inter_out), T, latent_dim, hidden_dim, clamp_scale);
-    } else if (T <= 16) {
+    } else if (T <= 2) {
         moe_w1_decode_reg_kernel<2><<<grid, 256, 0, st>>>(
             static_cast<const bf16*>(x_latent), static_cast<const uint8_t*>(w1_data),
             static_cast<const uint8_t*>(w1_scale), static_cast<const uint32_t*>(group_token),
@@ -447,10 +447,40 @@ extern "C" void nc_moe_w1_grouped(
     }
 }
 
-// Decode w2: transposed shared X (conflict-free), ILP 4 accumulators.
+__global__ void moe_w2_mask_kernel(
+    const bf16* __restrict__ inter_out,
+    uint8_t* __restrict__ mask,
+    int total_assign, int hidden_dim)
+{
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int idx = blockIdx.x * (blockDim.x >> 5) + warp;
+    int nbk = hidden_dim / 32;
+    if (idx >= total_assign * nbk) return;
+    int t = idx / nbk;
+    int bk = idx % nbk;
+    const uint16_t* row = reinterpret_cast<const uint16_t*>(inter_out + static_cast<int64_t>(t) * hidden_dim + bk * 32);
+    uint16_t bits = row[lane];
+    int nz = ((bits & 0x7FFFu) != 0) ? 1 : 0;
+    unsigned ballot = __ballot_sync(0xffffffffu, nz);
+    if (lane == 0) mask[idx] = (ballot != 0u) ? 1u : 0u;
+}
+
+extern "C" void nc_moe_w2_masks(
+    const void* inter_out, void* mask, int total_assign, int hidden_dim, void* stream)
+{
+    int nbk = hidden_dim / 32;
+    int total = total_assign * nbk;
+    int grid = (total + 7) / 8;
+    moe_w2_mask_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(inter_out), static_cast<uint8_t*>(mask), total_assign, hidden_dim);
+}
+
+// Decode w2: transposed shared X (conflict-free), ILP 4 accumulators, activation-sparse blocks.
 template <int MAX_M>
 __global__ void moe_w2_decode_kernel(
     const bf16* __restrict__ inter_out,
+    const uint8_t* __restrict__ x_mask,
     const uint8_t* __restrict__ w2_data,
     const uint8_t* __restrict__ w2_scale,
     const uint32_t* __restrict__ group_token,
@@ -494,6 +524,16 @@ __global__ void moe_w2_decode_kernel(
             #pragma unroll
             for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
             for (int bk = lane; bk < nbk; bk += 32) {
+                int active_m = 0;
+                if (x_mask == nullptr) {
+                    active_m = (1 << clen) - 1;
+                } else {
+                    #pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < clen && x_mask[static_cast<int64_t>(cs + m) * nbk + bk] != 0) active_m |= (1 << m);
+                    }
+                }
+                if (active_m == 0) continue;
                 uint4 wv = ld_cs_u4(w_ptr + bk);
                 float sc = ue8m0_to_float(ld_cs_u8(s_ptr + bk));
                 const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
@@ -502,7 +542,7 @@ __global__ void moe_w2_decode_kernel(
                 for (int j = 0; j < 16; ++j) wf[j] = decode_fp4x2(wb[j]);
                 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
-                    if (m < clen) {
+                    if (m < clen && (active_m & (1 << m))) {
                         float bs0 = 0.f, bs1 = 0.f, bs2 = 0.f, bs3 = 0.f;
                         #pragma unroll
                         for (int j = 0; j < 16; ++j) {
@@ -595,33 +635,41 @@ __global__ void moe_w2_prefill_kernel(
 }
 
 extern "C" void nc_moe_w2_grouped(
-    const void* inter_out, const void* w2_data, const void* w2_scale,
+    const void* inter_out, const void* x_mask, const void* w2_data, const void* w2_scale,
     const void* group_token, const void* group_slot, const void* group_weight, const void* offsets,
     const void* active_experts, void* assign_out,
     int T, int latent_dim, int hidden_dim, int num_experts, int max_active, void* stream)
 {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     dim3 grid((latent_dim + 63) / 64, max_active);
-    if (T <= 8) {
+    if (T <= 1) {
         size_t smem = static_cast<size_t>(1) * 16 * (hidden_dim / 32) * sizeof(uint32_t);
         moe_w2_decode_kernel<1><<<grid, 512, smem, st>>>(
-            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(w2_data),
+            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(x_mask),
+            static_cast<const uint8_t*>(w2_data),
             static_cast<const uint8_t*>(w2_scale), static_cast<const uint32_t*>(group_token),
             static_cast<const uint32_t*>(group_slot), static_cast<const float*>(group_weight),
             static_cast<const uint32_t*>(offsets), static_cast<const int32_t*>(active_experts),
             static_cast<float*>(assign_out), T, latent_dim, hidden_dim);
     } else if (T <= 16) {
-        size_t smem = static_cast<size_t>(2) * 16 * (hidden_dim / 32) * sizeof(uint32_t);
-        moe_w2_decode_kernel<2><<<grid, 512, smem, st>>>(
-            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(w2_data),
+        size_t smem = static_cast<size_t>(4) * 16 * (hidden_dim / 32) * sizeof(uint32_t);
+        moe_w2_decode_kernel<4><<<grid, 512, smem, st>>>(
+            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(x_mask),
+            static_cast<const uint8_t*>(w2_data),
             static_cast<const uint8_t*>(w2_scale), static_cast<const uint32_t*>(group_token),
             static_cast<const uint32_t*>(group_slot), static_cast<const float*>(group_weight),
             static_cast<const uint32_t*>(offsets), static_cast<const int32_t*>(active_experts),
             static_cast<float*>(assign_out), T, latent_dim, hidden_dim);
     } else if (T <= 32) {
-        size_t smem = static_cast<size_t>(2) * 32 * (hidden_dim / 32) * sizeof(float);
-        moe_w2_decode_kernel<2><<<grid, 512, smem, st>>>(
-            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(w2_data),
+        static bool w2_attr_set = false;
+        if (!w2_attr_set) {
+            cudaFuncSetAttribute(moe_w2_decode_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 100000);
+            w2_attr_set = true;
+        }
+        size_t smem = static_cast<size_t>(8) * 16 * (hidden_dim / 32) * sizeof(uint32_t);
+        moe_w2_decode_kernel<8><<<grid, 512, smem, st>>>(
+            static_cast<const bf16*>(inter_out), static_cast<const uint8_t*>(x_mask),
+            static_cast<const uint8_t*>(w2_data),
             static_cast<const uint8_t*>(w2_scale), static_cast<const uint32_t*>(group_token),
             static_cast<const uint32_t*>(group_slot), static_cast<const float*>(group_weight),
             static_cast<const uint32_t*>(offsets), static_cast<const int32_t*>(active_experts),

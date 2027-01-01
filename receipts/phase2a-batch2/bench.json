@@ -1,0 +1,75 @@
+{
+ "schema": 1,
+ "kind": "betterbench",
+ "testkit": "0.1.0",
+ "kit": "subframe-0.1.0",
+ "dev": false,
+ "recipe": "nemochonk-nano-95b-a7b-subframe",
+ "machine": {
+  "gpu_sku": "host",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64"
+ },
+ "written": "2027-01-01T02:21:10Z",
+ "target": "candidate",
+ "summary": {
+  "schema": 2,
+  "betterbench_version": "v26.12.2.2",
+  "corpus_version": "1.0",
+  "single_stream": {
+   "decode_tps": 64.06,
+   "ttft_p50_ms": 1163.59,
+   "ok": 40,
+   "total": 40,
+   "by_category": {
+    "chat": 56.88,
+    "code": 72.55,
+    "file_edit": 75.61,
+    "json": 83.84,
+    "math": 64.37,
+    "prose": 40.43,
+    "reasoning": 52.85,
+    "summarization": 70.25
+   }
+  },
+  "concurrency": [
+   {
+    "level": 1,
+    "requests": 8,
+    "ok": 8,
+    "aggregate_tps": 45.6,
+    "decode_tps_med": 63.42,
+    "ttft_p50_ms": 1234.66
+   },
+   {
+    "level": 2,
+    "requests": 8,
+    "ok": 8,
+    "aggregate_tps": 54.24,
+    "decode_tps_med": 39.36,
+    "ttft_p50_ms": 1278.08
+   },
+   {
+    "level": 4,
+    "requests": 8,
+    "ok": 8,
+    "aggregate_tps": 56.34,
+    "decode_tps_med": 22.86,
+    "ttft_p50_ms": 2088.13
+   },
+   {
+    "level": 8,
+    "requests": 8,
+    "ok": 8,
+    "aggregate_tps": 63.0,
+    "decode_tps_med": 19.19,
+    "ttft_p50_ms": 9993.96
+   }
+  ],
+  "prefill": []
+ }
+}

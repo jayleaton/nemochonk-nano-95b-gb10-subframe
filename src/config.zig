@@ -63,7 +63,7 @@ pub const PCA_SHORTLIST: u32 = 2048;
 pub const MAX_SLOTS: u32 = 16;
 pub const MAX_CHUNK_ROWS: u32 = 512;
 pub const DSA_SUBROWS: u32 = 16;
-pub const LOGIT_CHUNK_ROWS: u32 = 16;
+pub const LOGIT_CHUNK_ROWS: u32 = 32;
 pub const MAX_TOPK: u32 = 1024;
 
 pub const MixerType = enum(u8) { gdp, smqa };

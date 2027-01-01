@@ -1,0 +1,44 @@
+MTP prose numerical verification (safetensors numpy reference, bbvenv numpy 2.6.0)
+
+Prompt: 105-token prose passage (tmp/prose_tokens.json).
+Method: debug build with NEMO_MTP_DUMP=1 dumped slot.mtp_hidden, per-depth MTP hidden
+states, MTP layer-8 KV rows, and draft tokens for steps 1..5. A numpy reference
+recomputed the MTP layer (concat norms, mtp_linear MXFP8, SMQA indexer + FP8 KV +
+attention, wo, add_rmsnorm, shared expert, routed MoE, add2_rmsnorm) from the
+safetensors weights and the dumped target hidden/KV state.
+
+Step 1 (no rejection yet), depth 0:
+  normed_a maxdiff=0 exact=1.0000
+  normed_b maxdiff=0 exact=1.0000
+  qkv      maxdiff=0 exact=1.0000
+  KV row   fp8_maxdiff=0 scale_maxdiff=0 (bit-exact)
+  attn     maxdiff=0.00012207 exact=0.9998
+  mixer    maxdiff=0.015625 exact=0.9971
+  normed_ffn maxdiff=0.00390625 exact=0.9984
+  shared   maxdiff=0.0625 exact=0.6943
+  routed   maxdiff=0.0625 exact=0.7682
+  hidden   maxdiff=0.125 exact=0.7998
+Step 1 depths 1-2: KV rows differ only because the hidden state differs by FP32
+accumulation-order rounding; hidden maxdiff 0.5 at depth 1-2.
+
+Step 5 (after partial rejection at step 4: emitted 2 of 4), depth 0:
+  KV row   fp8_maxdiff=0 scale_maxdiff=0 (bit-exact)
+  hidden   maxdiff=0.0625 exact=0.6377
+  got_tok=6702 (matches plain decode token at that position)
+
+Conclusion: MTP layer math and rollback/catchup state match the safetensors
+reference within FP32 accumulation-order rounding; no state/RoPE/KV/norm bug was
+found. The remaining prose acceptance (~28% of 3 drafts, ~0.84 bonus/step) is
+inherent to the model MTP head under greedy decoding.
+
+MTP vs plain exactness (after aligning M=1 and M>1 FP accumulation orders):
+  prose 120 tokens, K=1: first_diff=None
+  prose 120 tokens, K=3: first_diff=None
+  synthetic 120 tokens, K=1: first_diff=None
+  synthetic 120 tokens, K=3: first_diff=None
+  batch c=8 synthetic, 30 MTP steps vs 60 plain steps: all 8 slots first_diff=None
+  (57 tokens compared per slot).
+
+Prose acceptance probe (in-process, 128 tokens, K=3):
+  steps=69 emitted=127 mean_tok/step=1.841 bonus/step=0.841 draft_accept_rate=28.0%
+  acc0=38/69 acc1=14/69 acc2=6/69

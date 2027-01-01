@@ -1,0 +1,17 @@
+decode_start_ns=11018745344 steps=10
+rank kernel                                     grid           block   inst  total_ms  ms/step      %
+   1 gemv_mxfp8_multi_kernel                    2304x1           256    320    83.942    8.394  22.6%
+   2 moe_w1_decode_smem_kernel                  64x40            256    280    67.639    6.764  18.2%
+   3 moe_w2_decode_kernel                       12x40            512    280    54.918    5.492  14.8%
+   4 gemv_mxfp8_multi_kernel                    384x1            256    720    43.952    4.395  11.8%
+   5 gemv_mxfp8_multi_kernel                    32768x1          256     10    35.998    3.600   9.7%
+   6 gemv_mxfp8_multi_kernel                    512x1            256    280    20.084    2.008   5.4%
+   7 pca_scores_kernel                          8192x1           256     30     8.967    0.897   2.4%
+   8 gemv_bf16_multi_kernel                     128x1            256    280     8.381    0.838   2.3%
+   9 gdp_householder3_slots_kernel              24x8             256    640     7.365    0.737   2.0%
+  10 gemv_bf16_multi_kernel                     192x1            256    280     7.182    0.718   1.9%
+  11 gemv_bf16_multi_kernel                     1536x1           256    280     7.119    0.712   1.9%
+  12 gemv_mxfp8_multi_kernel                    1536x1           256     40     6.966    0.697   1.9%
+  13 wide_write_dual_read_rmsnorm_kernel        4x1              512    720     6.798    0.680   1.8%
+  14 gemv_mxfp8_m1_kernel                       384x1            256     97     6.794    0.679   1.8%
+  15 gemv_mxfp8_multi_kernel                    576x1            256     80     5.690    0.569   1.5%
