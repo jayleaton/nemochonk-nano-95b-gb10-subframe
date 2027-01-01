@@ -143,6 +143,7 @@ pub const GdpSlotDesc = extern struct {
 pub const LinearMxfp8 = struct {
     data: ?[*]u8 = null,
     scale: ?[*]u8 = null,
+    bf16: ?[*]u16 = null,
     N: u32 = 0,
     K: u32 = 0,
 };

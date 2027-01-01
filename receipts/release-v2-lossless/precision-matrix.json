@@ -1,0 +1,65 @@
+[
+  {
+    "op": "dense_shared_trunk_weights",
+    "regime": "*",
+    "reference_precision": "MXFP8 weights / BF16 activations",
+    "candidate_precision": "MXFP8 weights / BF16 activations",
+    "reference_weights": "MXFP8",
+    "candidate_weights": "MXFP8",
+    "reference_activations": "BF16",
+    "candidate_activations": "BF16",
+    "reference_accumulation": "FP32",
+    "candidate_accumulation": "FP32",
+    "verdict": "PRECISION_MATCHED"
+  },
+  {
+    "op": "routed_experts_moe",
+    "regime": "*",
+    "reference_precision": "MXFP4 weights / BF16 activations",
+    "candidate_precision": "MXFP4 weights / BF16 activations",
+    "reference_weights": "MXFP4",
+    "candidate_weights": "MXFP4",
+    "reference_activations": "BF16",
+    "candidate_activations": "BF16",
+    "reference_accumulation": "FP32",
+    "candidate_accumulation": "FP32",
+    "verdict": "PRECISION_MATCHED"
+  },
+  {
+    "op": "lm_head",
+    "regime": "*",
+    "reference_precision": "MXFP8 weights / BF16 activations",
+    "candidate_precision": "MXFP8 weights / BF16 activations",
+    "reference_weights": "MXFP8",
+    "candidate_weights": "MXFP8",
+    "reference_activations": "BF16",
+    "candidate_activations": "BF16",
+    "reference_accumulation": "FP32",
+    "candidate_accumulation": "FP32",
+    "verdict": "PRECISION_MATCHED"
+  },
+  {
+    "op": "mtp_layer",
+    "regime": "mtp",
+    "reference_precision": "MXFP8/MXFP4 weights / BF16 activations",
+    "candidate_precision": "MXFP8/MXFP4 weights / BF16 activations",
+    "reference_weights": "MXFP8/MXFP4",
+    "candidate_weights": "MXFP8/MXFP4",
+    "reference_activations": "BF16",
+    "candidate_activations": "BF16",
+    "reference_accumulation": "FP32",
+    "candidate_accumulation": "FP32",
+    "verdict": "PRECISION_MATCHED"
+  },
+  {
+    "op": "kv_cache_and_recurrent_state",
+    "regime": "*",
+    "reference_precision": "BF16",
+    "candidate_precision": "BF16",
+    "reference_kv": "BF16",
+    "candidate_kv": "BF16",
+    "reference_accumulation": "FP32",
+    "candidate_accumulation": "FP32",
+    "verdict": "PRECISION_MATCHED"
+  }
+]

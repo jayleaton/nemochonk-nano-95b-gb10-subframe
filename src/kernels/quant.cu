@@ -160,6 +160,39 @@ extern "C" void nc_quantize_bf16_to_mxfp8_swz(
         rows_valid, rows_pad, K);
 }
 
+// MXFP8 (row-major data, swizzled UE8M0 scales) -> BF16 row-major.
+__global__ void dequant_mxfp8_to_bf16_kernel(
+    const uint8_t* __restrict__ src_fp8,
+    const uint8_t* __restrict__ src_scale,
+    bf16* __restrict__ dst_bf16,
+    int N, int K)
+{
+    int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
+    int64_t total = static_cast<int64_t>(N) * K;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int row = static_cast<int>(idx / K);
+    int col = static_cast<int>(idx % K);
+    int b = col / 32;
+    uint8_t qb = src_fp8[idx];
+    uint8_t sb = src_scale[sf_offset(row, b, inner_pad)];
+    float v = fp8_e4m3_to_float(qb) * ue8m0_to_float(sb);
+    dst_bf16[idx] = f2bf(v);
+}
+
+extern "C" void nc_dequant_mxfp8_to_bf16(
+    const void* src_fp8, const void* src_scale, void* dst_bf16,
+    int N, int K, void* stream)
+{
+    int64_t total = static_cast<int64_t>(N) * K;
+    int grid = static_cast<int>((total + 255) / 256);
+    dequant_mxfp8_to_bf16_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(src_fp8),
+        static_cast<const uint8_t*>(src_scale),
+        static_cast<bf16*>(dst_bf16), N, K);
+}
+
 // Fused clamped-ReLU^2 + BF16 -> MXFP8 swizzled quantization.
 __global__ void clamped_relu2_quantize_swz_kernel(
     const bf16* __restrict__ src,

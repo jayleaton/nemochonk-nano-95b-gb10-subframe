@@ -1,0 +1,4 @@
+# Historical phase2a/phase2b batch receipts contained private build paths in earlier commits.
+# They were cleaned from the working tree in 98106a6; allowlist only those historical blobs.
+history receipts/phase2a-batch[0-9]+/README\.md:
+history receipts/phase2b-batch[0-9]+/README\.md:

@@ -308,10 +308,18 @@ extern "C" int nc_lt_prewarm_all(void* handle) {
     struct Shape { int N, K, out_f32; };
     const Shape bf16_shapes[] = {
         {512, 3072, 1},
+        {512, 3072, 0},
         {768, 3072, 0},
         {3072, 768, 0},
         {132, 3072, 0},
         {96, 3072, 0},
+        {18432, 3072, 0},
+        {3072, 1536, 0},
+        {4608, 3072, 0},
+        {3072, 4096, 0},
+        {12288, 3072, 0},
+        {3072, 12288, 0},
+        {4096, 3072, 0},
     };
     struct MxShape { int N, K; };
     const MxShape mx_shapes[] = {
@@ -329,13 +337,13 @@ extern "C" int nc_lt_prewarm_all(void* handle) {
     const int maxN = 18432;
     const int maxK = 12288;
     void *dX = nullptr, *dW = nullptr, *dY = nullptr, *dSA = nullptr, *dSB = nullptr;
-    if (cudaMalloc(&dX, (size_t)maxM * maxK) != cudaSuccess) return -2;
-    if (cudaMalloc(&dW, (size_t)maxN * maxK) != cudaSuccess) { cudaFree(dX); return -2; }
+    if (cudaMalloc(&dX, (size_t)maxM * maxK * 2) != cudaSuccess) return -2;
+    if (cudaMalloc(&dW, (size_t)maxN * maxK * 2) != cudaSuccess) { cudaFree(dX); return -2; }
     if (cudaMalloc(&dY, (size_t)maxM * maxN * 2) != cudaSuccess) { cudaFree(dX); cudaFree(dW); return -2; }
     if (cudaMalloc(&dSA, (size_t)maxN * (maxK / 32)) != cudaSuccess) { cudaFree(dX); cudaFree(dW); cudaFree(dY); return -2; }
     if (cudaMalloc(&dSB, (size_t)maxM * (maxK / 32)) != cudaSuccess) { cudaFree(dX); cudaFree(dW); cudaFree(dY); cudaFree(dSA); return -2; }
-    cudaMemset(dX, 0x38, (size_t)maxM * maxK);
-    cudaMemset(dW, 0x38, (size_t)maxN * maxK);
+    cudaMemset(dX, 0x38, (size_t)maxM * maxK * 2);
+    cudaMemset(dW, 0x38, (size_t)maxN * maxK * 2);
     cudaMemset(dSA, 127, (size_t)maxN * (maxK / 32));
     cudaMemset(dSB, 127, (size_t)maxM * (maxK / 32));
     int rc = 0;

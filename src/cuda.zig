@@ -78,6 +78,7 @@ pub extern "c" fn nc_select_topk(scores: ?*const anyopaque, stride: c_int, topk_
 pub extern "c" fn nc_select_topk_fp16(scores: ?*const anyopaque, stride: c_int, topk_indices: ?*anyopaque, row_pos: ?*const anyopaque, T: c_int, topk: c_int, stream: Stream) void;
 pub extern "c" fn nc_sparse_mqa_write_kv(qkv: ?*const anyopaque, kv_base: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, stream: Stream) void;
 pub extern "c" fn nc_sparse_mqa_attn(qkv: ?*const anyopaque, kv_base: ?*const anyopaque, topk_indices: ?*const anyopaque, out: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, n_heads: c_int, topk: c_int, stream: Stream) void;
+pub extern "c" fn nc_sparse_mqa_tc(qkv: ?*const anyopaque, slot_kv_base: ?*const anyopaque, topk_indices: ?*const anyopaque, out: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, n_heads: c_int, topk: c_int, stream: Stream) void;
 pub extern "c" fn nc_sparse_mqa_tc_quant(qkv: ?*const anyopaque, slot_kv_base: ?*const anyopaque, topk_indices: ?*const anyopaque, dst_fp8: ?*anyopaque, dst_scale: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, n_heads: c_int, topk: c_int, stream: Stream) void;
 pub extern "c" fn nc_sparse_mqa_tc_decode(qkv: ?*const anyopaque, slot_kv_base: ?*const anyopaque, topk_indices: ?*const anyopaque, out: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, n_heads: c_int, topk: c_int, stream: Stream) void;
 pub extern "c" fn nc_sparse_mqa_tc_quant_decode(qkv: ?*const anyopaque, slot_kv_base: ?*const anyopaque, topk_indices: ?*const anyopaque, dst_fp8: ?*anyopaque, dst_scale: ?*anyopaque, row_pos: ?*const anyopaque, row_slot: ?*const anyopaque, T: c_int, max_seq_len: c_int, layer: c_int, num_layers: c_int, n_heads: c_int, topk: c_int, stream: Stream) void;
@@ -103,6 +104,7 @@ pub extern "c" fn nc_moe_w2_w4a16(inter_bf16: ?*const anyopaque, w2_data: ?*cons
 pub extern "c" fn nc_reorder_experts_tiled(src: ?*const anyopaque, dst: ?*anyopaque, E: c_int, N: c_int, K: c_int, stream: Stream) void;
 
 pub extern "c" fn nc_quantize_bf16_to_mxfp8_swz(src: ?*const anyopaque, opt_qscale_f32: ?*const anyopaque, dst_fp8: ?*anyopaque, dst_ue8m0: ?*anyopaque, rows_valid: c_int, rows_pad: c_int, K: c_int, stream: Stream) void;
+pub extern "c" fn nc_dequant_mxfp8_to_bf16(src_fp8: ?*const anyopaque, src_scale: ?*const anyopaque, dst_bf16: ?*anyopaque, N: c_int, K: c_int, stream: Stream) void;
 pub extern "c" fn nc_clamped_relu2_quantize_mxfp8_swz(src: ?*const anyopaque, dst_fp8: ?*anyopaque, dst_ue8m0: ?*anyopaque, rows_valid: c_int, rows_pad: c_int, K: c_int, clamp_scale: f32, stream: Stream) void;
 
 pub extern "c" fn nc_lt_create() ?*anyopaque;

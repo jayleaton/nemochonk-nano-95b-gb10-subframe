@@ -113,6 +113,18 @@ fn loadLinearMxfp8(
             if (cuda.cudaStreamSynchronize(stream) != 0) return error.Cuda;
         }
     }
+    const bf16_bytes: usize = @as(usize, N) * @as(usize, K) * 2;
+    const bf16_ptr = try cudaMallocTracked(allocs, bf16_bytes);
+    out.bf16 = @ptrCast(@alignCast(bf16_ptr.?));
+    cuda.nc_dequant_mxfp8_to_bf16(
+        @ptrCast(out.data.?),
+        @ptrCast(out.scale.?),
+        @ptrCast(out.bf16.?),
+        @intCast(N),
+        @intCast(K),
+        stream,
+    );
+    if (cuda.cudaStreamSynchronize(stream) != 0) return error.Cuda;
 }
 
 fn loadBf16Stacked(
