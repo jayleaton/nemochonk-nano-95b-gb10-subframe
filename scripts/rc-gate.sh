@@ -112,13 +112,14 @@ echo "[rc-gate] kl-eval --release-matrix"
 
 CAND_URL="http://127.0.0.1:$PORT"
 SERVER_PID=""
-cleanup() {
+stop_server() {
   if [ -n "${SERVER_PID:-}" ]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
   fi
 }
-trap cleanup EXIT
+trap stop_server EXIT
 
 if [ -x ./run.sh ]; then
   SUBFRAME_BIN="$SUBFRAME_BIN" ./run.sh --model "$MODEL_DIR" --port "$PORT" \
@@ -196,6 +197,9 @@ echo "[rc-gate] gate --release-candidate --kl-receipt"
   --kl-receipt "$KL_RECEIPT" \
   --head "$HEAD_JSON" \
   --receipt "$OUT_DIR/gate_rc.json"
+
+# Free the server's GPU memory before the in-process bench-decode step.
+stop_server
 
 echo "[rc-gate] bench-decode --verify-kl-receipt"
 "$SUBFRAME_BIN" bench-decode \
