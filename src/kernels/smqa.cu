@@ -1,3 +1,8 @@
+// Modified for SubFrame.
+// Small low-level quantization/scaling helpers in this file are adapted from
+// MiaAI-Lab/NemoChonk-Engine (Apache-2.0),
+// https://github.com/MiaAI-Lab/NemoChonk-Engine.
+// See the NOTICE file for attribution.
 #include "common.cuh"
 
 __device__ __forceinline__ int64_t idx_row_off(int layer, int pos, int max_seq_len) {

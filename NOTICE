@@ -13,8 +13,10 @@ Attribution:
     - src/kernels/smqa.cu
     - src/kernels/common.cuh:quantize_fp4_e2m1
     - src/kernels/quant.cu
+    - src/kernels/quant.cu:299-302 (matching Mia quant_gemm.cu:2242-2246)
   - PCA-256 LM-head shortlist approach (nc_pca256.bin)
 
-The Zig SubFrame core and custom CUDA kernels in this repository are original
-implementations; the items above are attributed for referenced helper patterns
-and the PCA-256 shortlist concept.
+The Zig SubFrame core and custom CUDA kernels are original SubFrame-native
+implementations; small low-level CUDA quantization/scaling helpers and the
+PCA-256 shortlist concept are adapted from MiaAI-Lab/NemoChonk-Engine under
+Apache-2.0 and attributed here and in file headers.

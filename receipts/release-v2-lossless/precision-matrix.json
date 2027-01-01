@@ -54,10 +54,10 @@
   {
     "op": "kv_cache_and_recurrent_state",
     "regime": "*",
-    "reference_precision": "BF16",
-    "candidate_precision": "BF16",
-    "reference_kv": "BF16",
-    "candidate_kv": "BF16",
+    "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+    "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+    "reference_kv": "FP8 E4M3 (scaled)",
+    "candidate_kv": "FP8 E4M3 (scaled)",
     "reference_accumulation": "FP32",
     "candidate_accumulation": "FP32",
     "verdict": "PRECISION_MATCHED"

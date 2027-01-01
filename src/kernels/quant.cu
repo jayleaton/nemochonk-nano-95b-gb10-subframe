@@ -1,3 +1,8 @@
+// Modified for SubFrame.
+// Small low-level quantization/scaling helpers in this file are adapted from
+// MiaAI-Lab/NemoChonk-Engine (Apache-2.0),
+// https://github.com/MiaAI-Lab/NemoChonk-Engine.
+// See the NOTICE file for attribution.
 #include "common.cuh"
 
 static __device__ __forceinline__ uint8_t f32x2_to_e2m1x2(float lo, float hi) {

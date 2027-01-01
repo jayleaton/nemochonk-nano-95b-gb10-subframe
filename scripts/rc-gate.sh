@@ -79,6 +79,22 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -x "$SUBFRAME_BIN" ] || { echo "subframe binary not executable: $SUBFRAME_BIN" >&2; exit 2; }
+
+preflight_help() {
+  local name="$1" flag="$2" help
+  help="$("$SUBFRAME_BIN" "$name" --help 2>&1)" || {
+    echo "subframe $name --help failed; RC gating requires jayleaton/subframe with PR #71 + PR #72 merged (combined commit 5348d367) or SUBFRAME_BIN pointing to an RC-capable build" >&2
+    exit 2
+  }
+  if ! grep -Fq -- "$flag" <<<"$help"; then
+    echo "subframe $name --help lacks $flag; RC gating requires jayleaton/subframe with PR #71 + PR #72 merged (combined commit 5348d367) or SUBFRAME_BIN pointing to an RC-capable build" >&2
+    exit 2
+  fi
+}
+preflight_help kl-eval --release-matrix
+preflight_help kl-eval --precision-matrix
+preflight_help gate --release-candidate
+preflight_help bench-decode --verify-kl-receipt
 [ -f "$CORE_LIB" ] || { echo "core library not found: $CORE_LIB" >&2; exit 2; }
 [ -d "$MODEL_DIR" ] || { echo "model directory not found: $MODEL_DIR" >&2; exit 2; }
 [ -f "$TOKENS_FILE" ] || { echo "tokens file not found: $TOKENS_FILE" >&2; exit 2; }
