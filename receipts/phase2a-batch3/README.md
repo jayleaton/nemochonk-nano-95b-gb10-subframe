@@ -1,12 +1,12 @@
 # Phase 2a Batch 3 — Integrated Fast Prefill + Decode/MTP
 
 Target: DGX Spark GB10 (SM121a), clean-room Zig+CUDA SubFrame core for `mistralai/NemoChonk-Nano-95B-A7B-Preview`.
-Branch: `opt/integrated-decode-batch3` (merge of `opt/decode-batch2` `47e77c39` and `opt/prefill-batch1` `8958599c`). All receipts measured from the final clean build of `libnemochonk_nano_subframe.so` on `dgx-02`.
+Branch: `opt/integrated-decode-batch3` (merge of `opt/decode-batch2` `47e77c39` and `opt/prefill-batch1` `8958599c`). All receipts measured from the final clean build of `libnemochonk_nano_subframe.so` on `the target DGX Spark GB10 host`.
 
 ## Commands
 
 ```bash
-# Build (dgx-02, ~/nemochonk-subframe-lab/wt-decode)
+# Build (the target DGX Spark GB10 host, the recipe worktree)
 rm -f libnemochonk_nano_subframe.so && ZIG=~/nemochonk-subframe-lab/tools/zig/zig make
 
 # ABI + parity + KL self-consistency

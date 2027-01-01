@@ -23,7 +23,10 @@ CHAT_TEMPLATE = """{%- set system_prompt = '' -%}
   {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
-  {{- '[THINK][/THINK]' -}}
+  {%- if enable_thinking is defined and not enable_thinking -%}
+  {%- else -%}
+    {{- '[THINK][/THINK]' -}}
+  {%- endif -%}
 {%- endif -%}"""
 
 

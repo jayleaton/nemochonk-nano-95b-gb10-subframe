@@ -380,7 +380,7 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_counter = try allocScratchTyped(state, u32, 8);
     state.act_fp8 = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.DENSE_HIDDEN);
     state.act_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.DENSE_HIDDEN / 32));
-    state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 8 * 4);
+    state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 16 * 4);
     state.moe_w2_mask = try allocScratchTyped(state, u8, @as(usize, T) * config.MOE_TOPK * (config.MOE_EXPERT_HIDDEN / 32));
     state.shared_inter = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_SHARED_HIDDEN * 2);
     state.dense_inter = try allocScratchTyped(state, u16, @as(usize, T) * config.DENSE_HIDDEN * 2);
@@ -439,7 +439,7 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.target_top_lse_dev = try allocScratchTyped(state, f32, @as(usize, MAX_VERIFY_ROWS) * 4);
 }
 
-fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
+fn slotAllocBuffersRaw(state: *CoreState, slot_id: u32) CoreError!void {
     const s = &state.slots[slot_id];
     const kv_bytes: usize = @as(usize, config.NUM_SMQA_LAYERS) * state.max_seq_len * config.KV_ROW_BYTES;
     const idx_bytes: usize = @as(usize, config.NUM_SMQA_LAYERS) * state.max_seq_len * config.IDX_ROW_BYTES;
@@ -469,6 +469,15 @@ fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
     s.mtp_hidden = @ptrCast(@alignCast(raw.?));
     raw = null;
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.mtp_hidden.?), 0, mtp_h_bytes, state.stream));
+}
+
+fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
+    const s = &state.slots[slot_id];
+    const kv_bytes: usize = @as(usize, config.NUM_SMQA_LAYERS) * state.max_seq_len * config.KV_ROW_BYTES;
+    const idx_bytes: usize = @as(usize, config.NUM_SMQA_LAYERS) * state.max_seq_len * config.IDX_ROW_BYTES;
+    const conv_bytes: usize = @as(usize, config.N_GDP) * config.GDP_CONV_DIM * 3 * 2;
+    const ssm_bytes: usize = @as(usize, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4;
+    try slotAllocBuffersRaw(state, slot_id);
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.conv_state.?), 0, conv_bytes, state.stream));
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.ssm_state.?), 0, ssm_bytes, state.stream));
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.kv_base.?), 0, kv_bytes, state.stream));
@@ -531,6 +540,49 @@ fn slotRestoreSnapshotState(state: *CoreState, slot_id: u32) CoreError!void {
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.conv_state.?), @ptrCast(s.snap_conv.?), conv_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.ssm_state.?), @ptrCast(s.snap_ssm.?), ssm_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
     s.seq_len = s.snap_seq_len;
+}
+
+fn slotCloneCowState(state: *CoreState, src_slot_id: u32, prefix_tokens: u32, dst_slot_id: u32) CoreError!void {
+    const src = &state.slots[src_slot_id];
+    const dst = &state.slots[dst_slot_id];
+    const conv_bytes: usize = @as(usize, config.N_GDP) * config.GDP_CONV_DIM * 3 * 2;
+    const ssm_bytes: usize = @as(usize, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4;
+    try slotAllocBuffersRaw(state, dst_slot_id);
+    var layer: u32 = 0;
+    while (layer < config.NUM_SMQA_LAYERS) : (layer += 1) {
+        const kv_off: usize = @as(usize, layer) * state.max_seq_len * config.KV_ROW_BYTES;
+        const idx_off: usize = @as(usize, layer) * state.max_seq_len * config.IDX_ROW_BYTES;
+        const kv_n: usize = @as(usize, prefix_tokens) * config.KV_ROW_BYTES;
+        const idx_n: usize = @as(usize, prefix_tokens) * config.IDX_ROW_BYTES;
+        if (kv_n > 0) {
+            try cudaCheck(cuda.cudaMemcpyAsync(
+                @ptrCast(dst.kv_base.? + kv_off),
+                @ptrCast(src.kv_base.? + kv_off),
+                kv_n,
+                cuda.MEMCPY_DEVICE_TO_DEVICE,
+                state.stream,
+            ));
+        }
+        if (idx_n > 0) {
+            try cudaCheck(cuda.cudaMemcpyAsync(
+                @ptrCast(dst.idx_base.? + idx_off),
+                @ptrCast(src.idx_base.? + idx_off),
+                idx_n,
+                cuda.MEMCPY_DEVICE_TO_DEVICE,
+                state.stream,
+            ));
+        }
+    }
+    try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(dst.conv_state.?), @ptrCast(src.conv_state.?), conv_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+    try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(dst.ssm_state.?), @ptrCast(src.ssm_state.?), ssm_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+    try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(dst.mtp_hidden.?), @ptrCast(src.mtp_hidden.?), @as(usize, config.DIM) * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+    try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+    dst.seq_len = prefix_tokens;
+    dst.pending_verify = 0;
+    dst.pending_count = 0;
+    dst.pending_pos = 0;
+    dst.snap_valid = false;
+    dst.snap_seq_len = 0;
 }
 
 fn optConst(p: anytype) ?*const anyopaque {
@@ -1246,6 +1298,7 @@ fn forwardBatchFastCore(
     const M128: u32 = roundUp(total_rows, 128);
     const M256: u32 = roundUp(total_rows, 256);
     const lt = state.lt_handle orelse return error.Invalid;
+    const use_prefill = total_rows > config.MAX_SLOW_ROWS;
 
     var bi: u32 = 0;
     while (bi < config.N_BLOCKS) : (bi += 1) {
@@ -1282,7 +1335,8 @@ fn forwardBatchFastCore(
                 cuda.nc_copy_rows_strided(@ptrCast(state.gdp_qkv_gate.?), @intCast(config.GDP_QKVG_DIM), @ptrCast(qkv_dst), @intCast(config.GDP_CONV_DIM), @intCast(total_rows), @intCast(config.GDP_CONV_DIM), state.stream);
                 try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(db_dst), @ptrCast(state.gdp_dec_beta.?), @as(usize, total_rows) * config.GDP_DB_DIM * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
             }
-            cuda.nc_gdp_conv_precompute_fused_fast(
+            if (use_prefill) {
+                cuda.nc_gdp_conv_precompute_fused_fast(
                 @ptrCast(state.gdp_qkv_gate.?),
                 @intCast(config.GDP_QKVG_DIM),
                 @ptrCast(blk.gdp.conv_weight.?),
@@ -1300,7 +1354,7 @@ fn forwardBatchFastCore(
                 @intCast(total_rows),
                 state.stream,
             );
-            cuda.nc_gdp_householder3_fast(
+                cuda.nc_gdp_householder3_fast(
                 @ptrCast(state.gdp_qkv_conv.?),
                 @ptrCast(state.gdp_scalars.?),
                 @ptrCast(state.slot_descs_dev.?),
@@ -1310,6 +1364,36 @@ fn forwardBatchFastCore(
                 @intCast(config.GDP_HEADS),
                 state.stream,
             );
+            } else {
+                cuda.nc_gdp_conv_precompute_fused_fast_decode(
+                @ptrCast(state.gdp_qkv_gate.?),
+                @intCast(config.GDP_QKVG_DIM),
+                @ptrCast(blk.gdp.conv_weight.?),
+                @ptrCast(state.gdp_dec_beta.?),
+                @ptrCast(blk.gdp.A_log.?),
+                @ptrCast(blk.gdp.dt_bias.?),
+                @ptrCast(state.slot_descs_dev.?),
+                @intCast(num_descs),
+                @intCast(spec.gdp_idx),
+                @ptrCast(state.gdp_qkv_conv.?),
+                @intCast(config.GDP_CONV_DIM),
+                @ptrCast(state.gdp_scalars.?),
+                @intCast(config.GDP_HEADS),
+                config.GDP_DECAY_LOWER_BOUND,
+                @intCast(total_rows),
+                state.stream,
+            );
+                cuda.nc_gdp_householder3_fast_decode(
+                @ptrCast(state.gdp_qkv_conv.?),
+                @ptrCast(state.gdp_scalars.?),
+                @ptrCast(state.slot_descs_dev.?),
+                @intCast(num_descs),
+                @intCast(spec.gdp_idx),
+                @ptrCast(state.gdp_attn_out.?),
+                @intCast(config.GDP_HEADS),
+                state.stream,
+            );
+            }
             cuda.nc_gdp_gated_rmsnorm_quantize_fast(
                 @ptrCast(state.gdp_attn_out.?),
                 @ptrCast(state.gdp_qkv_gate.? + @as(usize, config.GDP_CONV_DIM)),
@@ -1429,7 +1513,8 @@ fn forwardBatchFastCore(
                 @intCast(config.NUM_SMQA_LAYERS),
                 state.stream,
             );
-            cuda.nc_sparse_mqa_tc_quant(
+            if (use_prefill) {
+                cuda.nc_sparse_mqa_tc_quant(
                 @ptrCast(state.smqa_qkv.?),
                 @ptrCast(state.slot_kv_ptrs_dev.?),
                 @ptrCast(state.idx_topk.?),
@@ -1445,6 +1530,24 @@ fn forwardBatchFastCore(
                 @intCast(config.DSA_TOPK),
                 state.stream,
             );
+            } else {
+                cuda.nc_sparse_mqa_tc_quant_decode(
+                @ptrCast(state.smqa_qkv.?),
+                @ptrCast(state.slot_kv_ptrs_dev.?),
+                @ptrCast(state.idx_topk.?),
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(state.row_pos_dev.?),
+                @ptrCast(state.row_slot_dev.?),
+                @intCast(total_rows),
+                @intCast(state.max_seq_len),
+                @intCast(spec.smqa_idx),
+                @intCast(config.NUM_SMQA_LAYERS),
+                @intCast(config.SMQA_HEADS),
+                @intCast(config.DSA_TOPK),
+                state.stream,
+            );
+            }
             try ltCheck(cuda.nc_lt_mxfp8_bf16(
                 lt,
                 @ptrCast(state.act_fp8.?),
@@ -1489,6 +1592,7 @@ fn forwardBatchFastCore(
                 optConst(next_n2_w),
                 optMut(next_o2),
                 1,
+                1,
                 @intCast(total_rows),
                 @intCast(config.DIM),
                 @intCast(config.NUM_RESIDUAL_STREAMS),
@@ -1512,6 +1616,7 @@ fn forwardBatchFastCore(
                 null,
                 null,
                 null,
+                0,
                 0,
                 @intCast(total_rows),
                 @intCast(config.DIM),
@@ -1554,8 +1659,11 @@ fn forwardBatchFastCore(
                     @intCast(config.DENSE_HIDDEN),
                     state.stream,
                 ));
-                cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                cuda.nc_wide_write_dual_update_dual_read_rmsnorm_fused_fast(
                     @ptrCast(state.wide_streams.?),
+                    @ptrCast(state.mixer_out.?),
+                    @ptrCast(blk.attn_write_logit.?),
+                    @ptrCast(blk.attn_retention_logit.?),
                     @ptrCast(state.shared_out.?),
                     null,
                     @ptrCast(blk.ffn_write_logit.?),
@@ -1645,10 +1753,11 @@ fn forwardBatchFastCore(
                     state.stream,
                 ));
                 const total_assign: u32 = total_rows * config.MOE_TOPK;
-                const bm: u32 = 96;
+                const bm: u32 = if (use_prefill) 192 else 96;
                 const bn: u32 = 128;
                 const n_tiles_w1: u32 = (config.MOE_EXPERT_HIDDEN + bn - 1) / bn;
                 const n_tiles_w2: u32 = (config.MOE_LATENT_DIM + bn - 1) / bn;
+                const n_tiles_w1_work: u32 = if (use_prefill) n_tiles_w1 / 16 else n_tiles_w1;
                 cuda.nc_moe_count_prefix_worklist(
                     @ptrCast(state.moe_topk_ids.?),
                     @ptrCast(state.moe_group_offsets.?),
@@ -1659,7 +1768,7 @@ fn forwardBatchFastCore(
                     @intCast(total_assign),
                     @intCast(config.MOE_EXPERTS),
                     @intCast(bm),
-                    @intCast(n_tiles_w1),
+                    @intCast(n_tiles_w1_work),
                     @intCast(n_tiles_w2),
                     state.stream,
                 );
@@ -1672,7 +1781,8 @@ fn forwardBatchFastCore(
                     @intCast(config.MOE_LATENT_DIM),
                     state.stream,
                 );
-                cuda.nc_moe_w1_fp4(
+                if (use_prefill) {
+                    cuda.nc_moe_w1_fp4(
                     @ptrCast(state.moe_quant_latent.?),
                     @ptrCast(state.moe_quant_latent_scale.?),
                     @ptrCast(state.moe_group_token.?),
@@ -1690,7 +1800,7 @@ fn forwardBatchFastCore(
                     config.CLAMP_SCALE,
                     state.stream,
                 );
-                cuda.nc_moe_w2_fp4(
+                    cuda.nc_moe_w2_fp4(
                     @ptrCast(state.moe_inter_fp8.?),
                     @ptrCast(state.moe_inter_scale.?),
                     @ptrCast(blk.moe.experts.w2_data.?),
@@ -1707,6 +1817,43 @@ fn forwardBatchFastCore(
                     @intCast(n_tiles_w2),
                     state.stream,
                 );
+                } else {
+                    cuda.nc_moe_w1_fp4_decode(
+                    @ptrCast(state.moe_quant_latent.?),
+                    @ptrCast(state.moe_quant_latent_scale.?),
+                    @ptrCast(state.moe_group_token.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(blk.moe.experts.w1_data.?),
+                    @ptrCast(blk.moe.experts.w1_scale.?),
+                    @ptrCast(state.moe_inter_fp8.?),
+                    @ptrCast(state.moe_inter_scale.?),
+                    @ptrCast(state.moe_tile_offsets.?),
+                    @ptrCast(state.moe_counter.?),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(n_tiles_w1),
+                    config.CLAMP_SCALE,
+                    state.stream,
+                );
+                    cuda.nc_moe_w2_fp4_decode(
+                    @ptrCast(state.moe_inter_fp8.?),
+                    @ptrCast(state.moe_inter_scale.?),
+                    @ptrCast(blk.moe.experts.w2_data.?),
+                    @ptrCast(blk.moe.experts.w2_scale.?),
+                    @ptrCast(state.moe_group_weight.?),
+                    @ptrCast(state.moe_group_slot.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(state.moe_assign_bf16.?),
+                    @ptrCast(state.moe_tile_offsets2.?),
+                    @ptrCast(state.moe_counter.? + 1),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(n_tiles_w2),
+                    state.stream,
+                );
+                }
                 cuda.nc_moe_reduce_rmsnorm_bf16(
                     @ptrCast(state.moe_assign_bf16.?),
                     @ptrCast(blk.moe.routed_norm.?),
@@ -1727,8 +1874,11 @@ fn forwardBatchFastCore(
                     @intCast(config.MOE_LATENT_DIM),
                     state.stream,
                 ));
-                cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                cuda.nc_wide_write_dual_update_dual_read_rmsnorm_fused_fast(
                     @ptrCast(state.wide_streams.?),
+                    @ptrCast(state.mixer_out.?),
+                    @ptrCast(blk.attn_write_logit.?),
+                    @ptrCast(blk.attn_retention_logit.?),
                     @ptrCast(state.shared_out.?),
                     @ptrCast(state.routed_out.?),
                     @ptrCast(blk.ffn_write_logit.?),
@@ -2421,7 +2571,7 @@ fn coreDescribe(core: ?*const abi.SfCore, out_desc: ?*abi.SfModelDesc) callconv(
     desc.max_draft_width = MAX_DRAFT_WIDTH;
     desc.vision_placement = abi.SF_VISION_NONE;
     desc.state_flags = abi.SF_STATE_RECURRENT_SSM | abi.SF_STATE_RECURRENT_REPLAY | abi.SF_STATE_CONV_RING;
-    desc.core_cap_flags = abi.SF_CORE_CAP_DETERMINISTIC | abi.SF_CORE_CAP_LOGITS_TOPK | abi.SF_CORE_CAP_BATCHED_PREFILL | abi.SF_CORE_CAP_IN_MODEL_MTP;
+    desc.core_cap_flags = abi.SF_CORE_CAP_DETERMINISTIC | abi.SF_CORE_CAP_LOGITS_TOPK | abi.SF_CORE_CAP_BATCHED_PREFILL | abi.SF_CORE_CAP_IN_MODEL_MTP | abi.SF_CORE_CAP_SLOT_COW;
     desc.weights_bytes = computeWeightsBytes();
     desc.kv_pool_bytes = @as(u64, state.max_slots) * config.NUM_SMQA_LAYERS * state.max_seq_len * (config.KV_ROW_BYTES + config.IDX_ROW_BYTES);
     desc.recurrent_pool_bytes = @as(u64, state.max_slots) * (@as(u64, config.N_GDP) * config.GDP_CONV_DIM * 3 * 2 + @as(u64, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4);
@@ -2550,9 +2700,41 @@ fn slotReset(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {
     return abi.SF_OK;
 }
 
-fn slotCloneCow(core: ?*abi.SfCore, _: u32, _: u32, _: ?*u32) callconv(.c) abi.SfStatus {
+fn slotCloneCow(core: ?*abi.SfCore, src_slot_id: u32, prefix_tokens: u32, out_dst_slot_id: ?*u32) callconv(.c) abi.SfStatus {
     const state = asState(core) orelse return failThread(abi.SF_ERR_INVALID_ARG, "slot_clone_cow NULL core");
-    return failCore(state, abi.SF_ERR_UNSUPPORTED, "slot_clone_cow not supported");
+    const out = out_dst_slot_id orelse return failCore(state, abi.SF_ERR_INVALID_ARG, "slot_clone_cow NULL out_dst_slot_id");
+    if (src_slot_id >= state.max_slots or (state.active_mask & (@as(u32, 1) << @intCast(src_slot_id))) == 0) {
+        return failCore(state, abi.SF_ERR_INVALID_SLOT, "slot_clone_cow src slot out of range or inactive");
+    }
+    const src = &state.slots[src_slot_id];
+    if (prefix_tokens > src.seq_len) {
+        return failCore(state, abi.SF_ERR_INVALID_ARG, "slot_clone_cow prefix_tokens exceeds src seq_len");
+    }
+    if (prefix_tokens < src.seq_len) {
+        return failCore(state, abi.SF_ERR_STATE_NOT_REPLAYABLE, "slot_clone_cow partial prefix not replayable for recurrent SSM");
+    }
+    var dst_id: u32 = state.max_slots;
+    var i: u32 = 0;
+    while (i < state.max_slots) : (i += 1) {
+        const bit: u32 = @as(u32, 1) << @intCast(i);
+        if ((state.active_mask & bit) == 0) {
+            dst_id = i;
+            break;
+        }
+    }
+    if (dst_id >= state.max_slots) return failCore(state, abi.SF_ERR_NO_FREE_SLOTS, "slot_clone_cow no free slots");
+    slotCloneCowState(state, src_slot_id, prefix_tokens, dst_id) catch |err| {
+        slotFreeBuffers(state, dst_id);
+        return switch (err) {
+            error.OutOfMemory => failCore(state, abi.SF_ERR_OUT_OF_MEMORY, "out of memory cloning slot state"),
+            error.Cuda => failCore(state, abi.SF_ERR_BACKEND, "CUDA error cloning slot state"),
+            error.Invalid => failCore(state, abi.SF_ERR_INTERNAL, "invalid slot clone"),
+        };
+    };
+    state.slots[dst_id].active = true;
+    state.active_mask |= @as(u32, 1) << @intCast(dst_id);
+    out.* = dst_id;
+    return abi.SF_OK;
 }
 
 fn slotSnapshot(core: ?*abi.SfCore, slot_id: u32) callconv(.c) abi.SfStatus {

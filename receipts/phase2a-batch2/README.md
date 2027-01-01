@@ -1,12 +1,12 @@
 # Phase 2a Batch 2 — Decode Bandwidth, Batched MTP K=3 & Prose MTP Verification
 
 Target: DGX Spark GB10 (SM121a), CUDA 13.2, clean-room Zig+CUDA SubFrame core for `mistralai/NemoChonk-Nano-95B-A7B-Preview`.
-Branch: `opt/decode-batch2` (base `f5018ef`, Phase 2a Batch 1). All receipts measured from the final clean build of `libnemochonk_nano_subframe.so` on `dgx-02`.
+Branch: `opt/decode-batch2` (base `f5018ef`, Phase 2a Batch 1). All receipts measured from the final clean build of `libnemochonk_nano_subframe.so` on `the target DGX Spark GB10 host`.
 
 ## Commands
 
 ```bash
-# Build (dgx-02, ~/nemochonk-subframe-lab/wt-decode)
+# Build (the target DGX Spark GB10 host, the recipe worktree)
 rm -f libnemochonk_nano_subframe.so && ZIG=~/nemochonk-subframe-lab/tools/zig/zig make
 
 # ABI + parity + KL self-consistency
@@ -67,7 +67,7 @@ MTP K=3 is now enabled for all batch sizes (previously batch >=2 was capped at K
 - Single-stream decode: **64.06 tok/s**, TTFT p50 1163.59 ms, 40/40 ok.
 - Categories: chat 56.88, code 72.55, file_edit 75.61, json 83.84, math 64.37, prose 40.43, reasoning 52.85, summarization 70.25 tok/s.
 - Concurrency aggregate: c1 **45.60** (63.42 med/req, TTFT p50 1234.66 ms), c2 **54.24** (39.36, 1278.08 ms), c4 **56.34** (22.86, 2088.13 ms), c8 **63.00** (19.19, 9993.96 ms).
-- Prefill is unchanged (Phase 2b on `dgx-01j`); this receipt covers decode + concurrency only.
+- Prefill is unchanged (Phase 2b on `the target DGX Spark GB10 host`); this receipt covers decode + concurrency only.
 
 ### Served prose MTP acceptance (greedy, 128 tokens)
 - `speculative_mtp_capacity_tokens_total` 192 (= 64 steps x 3 drafts)

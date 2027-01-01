@@ -1,0 +1,31 @@
+ 1331.349 ms    152 cutlass3x_sm120_bstensorop_s16832gemm_block_scaled_ue8m0xe4m3_ue8m0xe4m3_f32_bf16_bf16_128x128x128_1
+  685.191 ms     32 gdp_householder3_fast_kernel(const __nv_bfloat16 *, const float *, const GdpSlotDesc *, int, int, __
+  432.155 ms     28 moe_w1_fp4_kernel(const unsigned char *, const unsigned char *, const unsigned int *, const unsigned
+  412.203 ms      8 void sparse_mqa_tc_kernel<(bool)1>(const __nv_bfloat16 *, unsigned char *const *, const int *, __nv_
+  395.632 ms     28 moe_w2_fp4_kernel(const unsigned char *, const unsigned char *, const unsigned char *, const unsigne
+  322.181 ms     32 wide_write_dual_update_dual_read_rmsnorm_fused_fast_kernel(__nv_bfloat16 *, const __nv_bfloat16 *, c
+  309.948 ms     32 void gdp_conv_precompute_fused_fast_kernel<(int)8>(const __nv_bfloat16 *, int, const __nv_bfloat16 *
+  192.600 ms     40 wide_write_dual_read_rmsnorm_fused_fast_kernel(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bf
+  117.290 ms    480 dsa_score_tc_kernel(const unsigned char *, const float *, const unsigned char *, int, int, int, int,
+   90.484 ms    480 select_topk_radix_fp16_kernel(const __half *, int, int *, const int *, int, int)
+   66.031 ms     32 clamped_relu2_quantize_swz_kernel(const __nv_bfloat16 *, unsigned char *, unsigned char *, int, int,
+   65.290 ms     28 void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x256_32x3_tn_align8>(T1::Para
+   64.307 ms     28 moe_reduce_rmsnorm_bf16_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, i
+   50.048 ms     28 nvjet_sm121_tst_mma_128x208x64_2_32x104x64_tmaAB_bz_TNNN
+   40.317 ms     28 nvjet_sm121_tss_mma_128x208x64_2_32x104x64_tmaAB_bz_TNNN
+   34.327 ms     32 gdp_gated_rmsnorm_quantize_fast_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, int, const __nv
+   29.072 ms     32 nvjet_sm121_tst_mma_64x64x64_6_16x32x64_tmaAB_bz_TNNN
+   13.556 ms      8 layernorm_quantize_fast_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *,
+   13.517 ms     28 sigmoid_bias_topk_fast_kernel(const float *, const float *, int *, float *, int, int, int, float, in
+    8.551 ms      8 void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_64x3_tn_align2>(T1::Params)
+    7.491 ms     28 quantize_bf16_to_mxfp4_kernel(const __nv_bfloat16 *, unsigned char *, unsigned char *, int, int)
+    5.461 ms     28 moe_scatter_kernel(const int *, const float *, unsigned int *, unsigned int *, unsigned int *, float
+    4.305 ms     28 moe_count_prefix_worklist_kernel(const int *, unsigned int *, unsigned int *, unsigned int *, unsign
+    4.055 ms      1 embed_wide_init_kernel(const int *, const __nv_bfloat16 *, __nv_bfloat16 *, int, int, int)
+    3.692 ms      1 void gemv_mxfp8_kernel<(int)16, (bool)1>(const __nv_bfloat16 *, const unsigned char *, const unsigne
+    3.686 ms      1 wide_read_rmsnorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_b
+    2.311 ms      8 dsa_indexer_prep_cache_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, i
+    1.873 ms      8 sparse_mqa_write_fp8_kv_kernel(const __nv_bfloat16 *, unsigned char *const *, const int *, const int
+    1.276 ms      1 quantize_bf16_to_mxfp8_swz_kernel(const __nv_bfloat16 *, const float *, unsigned char *, unsigned ch
+    1.263 ms      8 layernorm_kernel(const __nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16
+TOTAL 4710.150

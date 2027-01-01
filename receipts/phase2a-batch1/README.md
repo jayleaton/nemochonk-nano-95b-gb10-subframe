@@ -6,7 +6,7 @@ Branch: `opt/decode-batch1` (base `e2d5f66`). All receipts measured from the fin
 ## Commands
 
 ```bash
-# Build (dgx-02, ~/nemochonk-subframe-lab/wt-decode)
+# Build (the target DGX Spark GB10 host, the recipe worktree)
 rm -f libnemochonk_nano_subframe.so && ZIG=~/nemochonk-subframe-lab/tools/zig/zig make
 
 # ABI + parity + KL self-consistency

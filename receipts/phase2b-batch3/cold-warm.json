@@ -1,0 +1,73 @@
+{
+ "schema": 1,
+ "kind": "cold-warm",
+ "testkit": "0.1.0",
+ "kit": "subframe-0.1.0",
+ "dev": false,
+ "recipe": "nemochonk-nano-95b-a7b-subframe",
+ "machine": {
+  "gpu_sku": "host",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64"
+ },
+ "written": "2027-01-01T11:12:13Z",
+ "target": "candidate",
+ "check": "cold_warm",
+ "verdict": "PASS",
+ "passed": true,
+ "boot_s": 15.046,
+ "page_cache": "kept",
+ "health_probe_ms": 0.55,
+ "cold": {
+  "ok": true,
+  "prompt_tokens": 3147,
+  "completion_tokens": 32,
+  "cached_tokens": 0,
+  "ttft_s": 0.5708,
+  "wall_s": 1.9613,
+  "prefill_tps": 5513.66,
+  "decode_tps": 22.29
+ },
+ "warm": {
+  "ok": 2,
+  "total": 2,
+  "ttft_s": 0.177,
+  "decode_tps": 22.32,
+  "cached_tokens": 3147
+ },
+ "warm_runs": [
+  {
+   "ok": true,
+   "prompt_tokens": 3228,
+   "completion_tokens": 32,
+   "cached_tokens": 3147,
+   "ttft_s": 0.1876,
+   "wall_s": 1.5757,
+   "prefill_tps": 17210.65,
+   "decode_tps": 22.33
+  },
+  {
+   "ok": true,
+   "prompt_tokens": 3228,
+   "completion_tokens": 32,
+   "cached_tokens": 3147,
+   "ttft_s": 0.1665,
+   "wall_s": 1.5561,
+   "prefill_tps": 19382.92,
+   "decode_tps": 22.31
+  }
+ ],
+ "speedup": {
+  "ttft_ratio": 0.3101,
+  "ttft_speedup_x": 3.225,
+  "decode_tps_cold": 22.29,
+  "decode_tps_warm": 22.32
+ },
+ "duration_s": 5.094,
+ "failures": [],
+ "warnings": []
+}

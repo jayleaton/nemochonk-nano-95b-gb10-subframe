@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Build the clean-room PCA-256 draft LM-head sidecar (sf_pca256.bin).
 
+The PCA-256 LM-head shortlist idea is credited to MiaAI-Lab (NemoChonk-Engine,
+nc_pca256.bin); this clean-room implementation writes the sidecar the core loads.
+
 Streams output.weight (BF16 [vocab, dim]) from the safetensors shards and runs
 a randomized SVD to obtain:
   V_r        [rank, dim] BF16 right singular vectors
