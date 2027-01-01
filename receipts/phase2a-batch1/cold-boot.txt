@@ -1,0 +1,21 @@
+Cold boot receipt (fresh server process, page cache kept)
+command: recipe_testkit cold-warm --server-cmd "subframe serve --manifest subframe.toml --core ./libnemochonk_nano_subframe.so --model ../models/NemoChonk-Nano-95B-A7B-Preview --model-name nemochonk-nano-95b-a7b-subframe --host 127.0.0.1 --port 18091 --max-batch-size 8 --max-context-tokens 32768 --spec-mode mtp --drafter none" --port 18091 --model nemochonk-nano-95b-a7b-subframe --target candidate --receipt receipts/phase2a-batch1/cold-warm.json --out /tmp/cold-warm-mtp.json
+
+boot_to_health_s: 11.042
+health_probe_ms: 1.46
+cold_request_prompt_tokens: 3155
+cold_request_completion_tokens: 32
+cold_request_ttft_s: 40.2825
+cold_request_prefill_tps: 78.32
+cold_request_decode_tps: 43.44
+cold_request_cached_tokens: 0
+
+warm_request_ttft_s: 41.748
+warm_request_decode_tps: 18.99
+warm_request_cached_tokens: 0
+warm_speedup_x: 0.965
+
+notes:
+- Prefix cache / SLOT_COW is disabled by design (SF_STATE_SLOT_COW is not advertised), so the cold-warm check's warm cached_tokens check is not applicable. The cold-warm receipt is retained as a diagnostic; cold boot timing is the primary receipt.
+- boot_to_health_s is measured from server process start to GET /health returning HTTP 200.
+- Cold decode uses greedy MTP (spec_mode=mtp, drafter none).

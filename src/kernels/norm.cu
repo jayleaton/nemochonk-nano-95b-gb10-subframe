@@ -87,6 +87,7 @@ extern "C" void nc_wide_read_rmsnorm(
         static_cast<const bf16*>(norm_weight), static_cast<bf16*>(out), T, D, num_streams, eps);
 }
 
+template <int BLOCK_THREADS>
 __global__ void wide_write_dual_read_rmsnorm_kernel(
     bf16* __restrict__ wide_streams,
     const bf16* __restrict__ update,
@@ -104,7 +105,7 @@ __global__ void wide_write_dual_read_rmsnorm_kernel(
 {
     int t = blockIdx.x;
     if (t >= T) return;
-    __shared__ float smem[8];
+    __shared__ float smem[BLOCK_THREADS / 32];
     __shared__ float s_w[4];
     __shared__ float s_ret[4];
     __shared__ float s_r1[4];
@@ -152,13 +153,13 @@ __global__ void wide_write_dual_read_rmsnorm_kernel(
             ss2 += x2 * x2;
         }
     }
-    float inv1 = rsqrtf(block_sum<256>(ss1, smem) / static_cast<float>(D) + eps);
+    float inv1 = rsqrtf(block_sum<BLOCK_THREADS>(ss1, smem) / static_cast<float>(D) + eps);
     bf16* dst1 = out1 + static_cast<int64_t>(t) * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         dst1[d] = f2bf(bf2f(s_mix1[d]) * inv1 * bf2f(norm1_weight[d]));
     }
     if (do2) {
-        float inv2 = rsqrtf(block_sum<256>(ss2, smem) / static_cast<float>(D) + eps);
+        float inv2 = rsqrtf(block_sum<BLOCK_THREADS>(ss2, smem) / static_cast<float>(D) + eps);
         bf16* dst2 = out2 + static_cast<int64_t>(t) * D;
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
             dst2[d] = f2bf(bf2f(s_mix2[d]) * inv2 * bf2f(norm2_weight[d]));
@@ -173,7 +174,7 @@ extern "C" void nc_wide_write_dual_read_rmsnorm(
     const void* read2_logit, const void* norm2_weight, void* out2,
     int T, int D, int num_streams, float eps, void* stream)
 {
-    wide_write_dual_read_rmsnorm_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    wide_write_dual_read_rmsnorm_kernel<512><<<T, 512, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<bf16*>(wide_streams), static_cast<const bf16*>(update),
         static_cast<const bf16*>(extra_update), static_cast<const bf16*>(write_logit),
         static_cast<const bf16*>(retention_logit), max_forget,
@@ -309,6 +310,7 @@ __global__ void gdp_causal_conv1d_silu_slots_kernel(
     int slot = blockIdx.y;
     if (slot >= num_slots) return;
     const GdpSlotDesc d = descs[slot];
+    if (d.rows <= 0) return;
     bf16* st = static_cast<bf16*>(d.conv_state) + static_cast<int64_t>(gdp_idx) * conv_dim * 3 + static_cast<int64_t>(c) * 3;
     float s0 = bf2f(st[0]), s1 = bf2f(st[1]), s2 = bf2f(st[2]);
     for (int t = 0; t < d.rows; ++t) {
@@ -347,10 +349,11 @@ __global__ void gdp_householder3_slots_kernel(
     if (head >= n_heads || slot >= num_slots) return;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int v0 = v_tile * 16 + warp * 2;
-    int v1 = v0 + 1;
+    int v0 = v_tile * 8 + warp;
+    if (v0 >= V_DIM) return;
     int k_base = lane * 4;
     const GdpSlotDesc d = descs[slot];
+    if (d.rows <= 0) return;
     const int q_off = 0;
     const int k_off = n_heads * K_DIM;
     const int v_off = n_heads * (K_DIM + H_STEPS * K_DIM);
@@ -360,9 +363,7 @@ __global__ void gdp_householder3_slots_kernel(
     float dt_b = bf2f(dt_bias[head]);
     float* ssm = static_cast<float*>(d.ssm_state) + static_cast<int64_t>(gdp_idx) * n_heads * V_DIM * K_DIM;
     float4* p0 = reinterpret_cast<float4*>(ssm + (static_cast<int64_t>(head) * V_DIM + v0) * K_DIM + k_base);
-    float4* p1 = reinterpret_cast<float4*>(ssm + (static_cast<int64_t>(head) * V_DIM + v1) * K_DIM + k_base);
     float4 st0 = *p0;
-    float4 st1 = *p1;
     for (int t = 0; t < d.rows; ++t) {
         int row = d.row0 + t;
         const bf16* tok_qkv = qkv_conv + static_cast<int64_t>(row) * conv_dim;
@@ -373,7 +374,6 @@ __global__ void gdp_householder3_slots_kernel(
         if (decay_lower_bound > -1e8f) g_log = fmaxf(g_log, decay_lower_bound);
         float g_exp = expf(g_log);
         st0.x *= g_exp; st0.y *= g_exp; st0.z *= g_exp; st0.w *= g_exp;
-        st1.x *= g_exp; st1.y *= g_exp; st1.z *= g_exp; st1.w *= g_exp;
         #pragma unroll
         for (int r = 0; r < H_STEPS; ++r) {
             const bf16* kp = tok_qkv + k_off + (head * H_STEPS + r) * K_DIM + k_base;
@@ -384,15 +384,10 @@ __global__ void gdp_householder3_slots_kernel(
             float beta_r = sigmoidf(bf2f(tok_db[n_heads + head * H_STEPS + r]));
             const bf16* vp = tok_qkv + v_off + (head * H_STEPS + r) * V_DIM;
             float tv0 = bf2f(vp[v0]);
-            float tv1 = bf2f(vp[v1]);
             float pred0 = warp_sum(fmaf(st0.x, k0, fmaf(st0.y, k1, fmaf(st0.z, k2, st0.w * k3))));
-            float pred1 = warp_sum(fmaf(st1.x, k0, fmaf(st1.y, k1, fmaf(st1.z, k2, st1.w * k3))));
             float d0 = beta_r * (tv0 - pred0);
-            float d1 = beta_r * (tv1 - pred1);
             st0.x = fmaf(d0, k0, st0.x); st0.y = fmaf(d0, k1, st0.y);
             st0.z = fmaf(d0, k2, st0.z); st0.w = fmaf(d0, k3, st0.w);
-            st1.x = fmaf(d1, k0, st1.x); st1.y = fmaf(d1, k1, st1.y);
-            st1.z = fmaf(d1, k2, st1.z); st1.w = fmaf(d1, k3, st1.w);
         }
         const bf16* qp = tok_qkv + q_off + head * K_DIM + k_base;
         float q0 = bf2f(qp[0]), q1 = bf2f(qp[1]), q2 = bf2f(qp[2]), q3 = bf2f(qp[3]);
@@ -400,25 +395,464 @@ __global__ void gdp_householder3_slots_kernel(
         float q_inv = rsqrtf(q_ss + L2_EPS) * Q_SCALE;
         q0 *= q_inv; q1 *= q_inv; q2 *= q_inv; q3 *= q_inv;
         float o0 = warp_sum(fmaf(st0.x, q0, fmaf(st0.y, q1, fmaf(st0.z, q2, st0.w * q3))));
-        float o1 = warp_sum(fmaf(st1.x, q0, fmaf(st1.y, q1, fmaf(st1.z, q2, st1.w * q3))));
         if (lane == 0) {
             bf16* o_row = out + static_cast<int64_t>(row) * (n_heads * V_DIM) + head * V_DIM;
             o_row[v0] = f2bf(o0);
-            o_row[v1] = f2bf(o1);
         }
     }
     *p0 = st0;
-    *p1 = st1;
 }
 
 extern "C" void nc_gdp_householder3_slots(
     const void* qkv_conv, const void* decay_beta, const void* A_log, const void* dt_bias,
     const void* descs, int num_slots, int gdp_idx, void* out, int n_heads, float decay_lower_bound, void* stream)
 {
-    dim3 grid(n_heads, 4, num_slots);
+    dim3 grid(n_heads, 8, num_slots);
     gdp_householder3_slots_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const bf16*>(qkv_conv), static_cast<const bf16*>(decay_beta),
         static_cast<const bf16*>(A_log), static_cast<const bf16*>(dt_bias),
         static_cast<const GdpSlotDesc*>(descs), num_slots, gdp_idx, static_cast<bf16*>(out),
         n_heads, decay_lower_bound);
+}
+
+__global__ void copy_rows_strided_kernel(
+    const bf16* __restrict__ src, int src_stride,
+    bf16* __restrict__ dst, int dst_stride,
+    int rows, int cols)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx >= total) return;
+    int r = idx / cols;
+    int c = idx % cols;
+    dst[static_cast<int64_t>(r) * dst_stride + c] = src[static_cast<int64_t>(r) * src_stride + c];
+}
+
+extern "C" void nc_copy_rows_strided(
+    const void* src, int src_stride, void* dst, int dst_stride,
+    int rows, int cols, void* stream)
+{
+    int total = rows * cols;
+    int grid = (total + 255) / 256;
+    copy_rows_strided_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(src), src_stride,
+        static_cast<bf16*>(dst), dst_stride, rows, cols);
+}
+
+__global__ void mtp_concat_norms_kernel(
+    const bf16* __restrict__ embed,
+    const bf16* __restrict__ hidden,
+    const bf16* __restrict__ norm_e,
+    const bf16* __restrict__ norm_h,
+    bf16* __restrict__ concat,
+    int T, int D, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float smem[8];
+    const bf16* e = embed + static_cast<int64_t>(t) * D;
+    const bf16* h = hidden + static_cast<int64_t>(t) * D;
+    float sse = 0.0f, ssh = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float ve = bf2f(e[d]);
+        float vh = bf2f(h[d]);
+        sse += ve * ve;
+        ssh += vh * vh;
+    }
+    float inv_e = rsqrtf(block_sum<256>(sse, smem) / static_cast<float>(D) + eps);
+    float inv_h = rsqrtf(block_sum<256>(ssh, smem) / static_cast<float>(D) + eps);
+    bf16* dst = concat + static_cast<int64_t>(t) * (2 * D);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        dst[d] = f2bf(bf2f(e[d]) * inv_e * bf2f(norm_e[d]));
+        dst[D + d] = f2bf(bf2f(h[d]) * inv_h * bf2f(norm_h[d]));
+    }
+}
+
+extern "C" void nc_mtp_concat_norms(
+    const void* embed, const void* hidden, const void* norm_e, const void* norm_h, void* concat,
+    int T, int D, float eps, void* stream)
+{
+    mtp_concat_norms_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(embed), static_cast<const bf16*>(hidden),
+        static_cast<const bf16*>(norm_e), static_cast<const bf16*>(norm_h),
+        static_cast<bf16*>(concat), T, D, eps);
+}
+
+__global__ void add_rmsnorm_kernel(
+    const bf16* __restrict__ a, bf16* __restrict__ residual, const bf16* __restrict__ weight,
+    bf16* __restrict__ out, int T, int D, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float smem[8];
+    const bf16* ap = a + static_cast<int64_t>(t) * D;
+    bf16* rp = residual + static_cast<int64_t>(t) * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = bf2f(ap[d]) + bf2f(rp[d]);
+        bf16 vb = f2bf(v);
+        rp[d] = vb;
+        float vf = bf2f(vb);
+        ss += vf * vf;
+    }
+    float inv = rsqrtf(block_sum<256>(ss, smem) / static_cast<float>(D) + eps);
+    bf16* dst = out + static_cast<int64_t>(t) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = bf2f(rp[d]);
+        dst[d] = f2bf(v * inv * bf2f(weight[d]));
+    }
+}
+
+extern "C" void nc_add_rmsnorm(
+    const void* a, void* residual, const void* weight, void* out,
+    int T, int D, float eps, void* stream)
+{
+    add_rmsnorm_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(a), static_cast<bf16*>(residual), static_cast<const bf16*>(weight),
+        static_cast<bf16*>(out), T, D, eps);
+}
+
+__global__ void add2_rmsnorm_kernel(
+    const bf16* __restrict__ a, const bf16* __restrict__ b, bf16* __restrict__ residual,
+    const bf16* __restrict__ weight, bf16* __restrict__ out, int T, int D, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float smem[8];
+    const bf16* ap = a + static_cast<int64_t>(t) * D;
+    const bf16* bp = b + static_cast<int64_t>(t) * D;
+    bf16* rp = residual + static_cast<int64_t>(t) * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v1 = bf2f(rp[d]) + bf2f(ap[d]);
+        float v2 = bf2f(f2bf(v1)) + bf2f(bp[d]);
+        bf16 vb = f2bf(v2);
+        rp[d] = vb;
+        float vf = bf2f(vb);
+        ss += vf * vf;
+    }
+    float inv = rsqrtf(block_sum<256>(ss, smem) / static_cast<float>(D) + eps);
+    bf16* dst = out + static_cast<int64_t>(t) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = bf2f(rp[d]);
+        dst[d] = f2bf(v * inv * bf2f(weight[d]));
+    }
+}
+
+extern "C" void nc_add2_rmsnorm(
+    const void* a, const void* b, void* residual, const void* weight, void* out,
+    int T, int D, float eps, void* stream)
+{
+    add2_rmsnorm_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(a), static_cast<const bf16*>(b), static_cast<bf16*>(residual),
+        static_cast<const bf16*>(weight), static_cast<bf16*>(out), T, D, eps);
+}
+
+__global__ void gather_slot_hidden_kernel(
+    void* const* __restrict__ src_ptrs,
+    const uint32_t* __restrict__ slot_ids,
+    bf16* __restrict__ dst_hidden,
+    int n, int D)
+{
+    int i = blockIdx.x;
+    if (i >= n) return;
+    const bf16* src = static_cast<const bf16*>(src_ptrs[slot_ids[i]]);
+    bf16* dst = dst_hidden + static_cast<int64_t>(i) * D;
+    int nvec = D / 8;
+    const uint4* sp = reinterpret_cast<const uint4*>(src);
+    uint4* dp = reinterpret_cast<uint4*>(dst);
+    for (int j = threadIdx.x; j < nvec; j += blockDim.x) dp[j] = sp[j];
+}
+
+extern "C" void nc_gather_slot_hidden(
+    const void* src_ptrs, const void* slot_ids, void* dst_hidden, int n, int D, void* stream)
+{
+    gather_slot_hidden_kernel<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<void* const*>(src_ptrs), static_cast<const uint32_t*>(slot_ids),
+        static_cast<bf16*>(dst_hidden), n, D);
+}
+
+__global__ void gather_hidden_to_slots_kernel(
+    const bf16* __restrict__ src_hidden,
+    const uint32_t* __restrict__ slot_ids,
+    void* const* __restrict__ dst_ptrs,
+    int n, int D)
+{
+    int i = blockIdx.x;
+    if (i >= n) return;
+    const bf16* src = src_hidden + static_cast<int64_t>(i) * D;
+    bf16* dst = static_cast<bf16*>(dst_ptrs[slot_ids[i]]);
+    int nvec = D / 8;
+    const uint4* sp = reinterpret_cast<const uint4*>(src);
+    uint4* dp = reinterpret_cast<uint4*>(dst);
+    for (int j = threadIdx.x; j < nvec; j += blockDim.x) dp[j] = sp[j];
+}
+
+extern "C" void nc_gather_hidden_to_slots(
+    const void* src_hidden, const void* slot_ids, const void* dst_ptrs, int n, int D, void* stream)
+{
+    gather_hidden_to_slots_kernel<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(src_hidden), static_cast<const uint32_t*>(slot_ids),
+        static_cast<void* const*>(dst_ptrs), n, D);
+}
+
+__global__ void mtp_update_hidden_kernel(
+    const bf16* __restrict__ final_hidden,
+    const uint32_t* __restrict__ accepted,
+    const uint32_t* __restrict__ slot_ids,
+    void* const* __restrict__ dst_ptrs,
+    int n, int K, int D)
+{
+    int i = blockIdx.x;
+    if (i >= n) return;
+    int row = i * (K + 1) + static_cast<int>(accepted[i]);
+    const bf16* src = final_hidden + static_cast<int64_t>(row) * D;
+    bf16* dst = static_cast<bf16*>(dst_ptrs[slot_ids[i]]);
+    int nvec = D / 8;
+    const uint4* sp = reinterpret_cast<const uint4*>(src);
+    uint4* dp = reinterpret_cast<uint4*>(dst);
+    for (int j = threadIdx.x; j < nvec; j += blockDim.x) dp[j] = sp[j];
+}
+
+extern "C" void nc_mtp_update_hidden(
+    const void* final_hidden, const void* accepted, const void* slot_ids, const void* dst_ptrs,
+    int n, int K, int D, void* stream)
+{
+    mtp_update_hidden_kernel<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(final_hidden), static_cast<const uint32_t*>(accepted),
+        static_cast<const uint32_t*>(slot_ids), static_cast<void* const*>(dst_ptrs), n, K, D);
+}
+
+__global__ void mtp_build_verify_kernel(
+    const uint32_t* __restrict__ anchor,
+    const uint32_t* __restrict__ drafts,
+    const uint32_t* __restrict__ slot_ids,
+    const uint32_t* __restrict__ pos_offsets,
+    void* const* __restrict__ conv_ptrs,
+    void* const* __restrict__ ssm_ptrs,
+    uint32_t* __restrict__ tokens_flat,
+    uint32_t* __restrict__ row_slot,
+    uint32_t* __restrict__ row_pos,
+    GdpSlotDesc* __restrict__ descs,
+    int n, int K)
+{
+    int i = blockIdx.x;
+    if (i >= n) return;
+    uint32_t slot = slot_ids[i];
+    uint32_t pos = pos_offsets[i];
+    if (threadIdx.x == 0) {
+        descs[i].row0 = i * (K + 1);
+        descs[i].rows = K + 1;
+        descs[i].start_pos = static_cast<int>(pos);
+        descs[i].pad = 0;
+        descs[i].conv_state = conv_ptrs[slot];
+        descs[i].ssm_state = ssm_ptrs[slot];
+    }
+    for (int r = threadIdx.x; r <= K; r += blockDim.x) {
+        int row = i * (K + 1) + r;
+        tokens_flat[row] = (r == 0) ? anchor[i] : drafts[(r - 1) * n + i];
+        row_slot[row] = slot;
+        row_pos[row] = pos + static_cast<uint32_t>(r);
+    }
+}
+
+extern "C" void nc_mtp_build_verify(
+    const void* anchor, const void* drafts, const void* slot_ids, const void* pos_offsets,
+    const void* conv_ptrs, const void* ssm_ptrs,
+    void* tokens_flat, void* row_slot, void* row_pos, void* descs,
+    int n, int K, void* stream)
+{
+    mtp_build_verify_kernel<<<n, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(anchor), static_cast<const uint32_t*>(drafts),
+        static_cast<const uint32_t*>(slot_ids), static_cast<const uint32_t*>(pos_offsets),
+        static_cast<void* const*>(conv_ptrs), static_cast<void* const*>(ssm_ptrs),
+        static_cast<uint32_t*>(tokens_flat), static_cast<uint32_t*>(row_slot),
+        static_cast<uint32_t*>(row_pos), static_cast<GdpSlotDesc*>(descs), n, K);
+}
+
+__global__ void mtp_build_draft_rows_kernel(
+    const uint32_t* __restrict__ anchor,
+    const uint32_t* __restrict__ drafts,
+    const uint32_t* __restrict__ slot_ids,
+    const uint32_t* __restrict__ pos_offsets,
+    uint32_t* __restrict__ tokens_out,
+    uint32_t* __restrict__ row_slot,
+    uint32_t* __restrict__ row_pos,
+    int n, int depth)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    tokens_out[i] = (depth == 0) ? anchor[i] : drafts[(depth - 1) * n + i];
+    row_slot[i] = slot_ids[i];
+    row_pos[i] = pos_offsets[i] - 1u + static_cast<uint32_t>(depth);
+}
+
+extern "C" void nc_mtp_build_draft_rows(
+    const void* anchor, const void* drafts, const void* slot_ids, const void* pos_offsets,
+    void* tokens_out, void* row_slot, void* row_pos, int n, int depth, void* stream)
+{
+    int grid = (n + 63) / 64;
+    mtp_build_draft_rows_kernel<<<grid, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(anchor), static_cast<const uint32_t*>(drafts),
+        static_cast<const uint32_t*>(slot_ids), static_cast<const uint32_t*>(pos_offsets),
+        static_cast<uint32_t*>(tokens_out), static_cast<uint32_t*>(row_slot),
+        static_cast<uint32_t*>(row_pos), n, depth);
+}
+
+__global__ void mtp_accept_greedy_kernel(
+    const uint32_t* __restrict__ draft_tokens,
+    const uint32_t* __restrict__ target_tokens,
+    uint32_t* __restrict__ accepted,
+    uint32_t* __restrict__ out_accepted_counts,
+    uint32_t* __restrict__ out_tokens,
+    int n, int K)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    uint32_t cursor = 0;
+    for (int i = 0; i < n; ++i) {
+        int acc = 0;
+        for (int j = 0; j < K; ++j) {
+            if (target_tokens[i * (K + 1) + j] == draft_tokens[j * n + i]) ++acc;
+            else break;
+        }
+        accepted[i] = static_cast<uint32_t>(acc);
+        out_accepted_counts[i] = static_cast<uint32_t>(acc + 1);
+        for (int j = 0; j < acc; ++j) out_tokens[cursor++] = draft_tokens[j * n + i];
+        out_tokens[cursor++] = target_tokens[i * (K + 1) + acc];
+    }
+}
+
+extern "C" void nc_mtp_accept_greedy(
+    const void* draft_tokens, const void* target_tokens,
+    void* accepted, void* out_accepted_counts, void* out_tokens,
+    int n, int K, void* stream)
+{
+    mtp_accept_greedy_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(draft_tokens), static_cast<const uint32_t*>(target_tokens),
+        static_cast<uint32_t*>(accepted), static_cast<uint32_t*>(out_accepted_counts),
+        static_cast<uint32_t*>(out_tokens), n, K);
+}
+
+__global__ void copy_state_cond_kernel(
+    void* const* __restrict__ snap_conv,
+    void* const* __restrict__ conv,
+    void* const* __restrict__ snap_ssm,
+    void* const* __restrict__ ssm,
+    const uint32_t* __restrict__ slot_ids,
+    const uint32_t* __restrict__ accepted,
+    int n, int K, size_t conv_bytes, size_t ssm_bytes)
+{
+    int i = blockIdx.y;
+    if (i >= n) return;
+    if (accepted[i] >= static_cast<uint32_t>(K)) return;
+    uint32_t slot = slot_ids[i];
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    uint4* sc = reinterpret_cast<uint4*>(snap_conv[slot]);
+    uint4* dc = reinterpret_cast<uint4*>(conv[slot]);
+    size_t nvec_c = conv_bytes / 16;
+    for (size_t j = tid; j < nvec_c; j += stride) dc[j] = sc[j];
+    uint4* ss = reinterpret_cast<uint4*>(snap_ssm[slot]);
+    uint4* ds = reinterpret_cast<uint4*>(ssm[slot]);
+    size_t nvec_s = ssm_bytes / 16;
+    for (size_t j = tid; j < nvec_s; j += stride) ds[j] = ss[j];
+}
+
+extern "C" void nc_copy_state_cond(
+    const void* snap_conv, const void* conv, const void* snap_ssm, const void* ssm,
+    const void* slot_ids, const void* accepted,
+    int n, int K, int conv_bytes, int ssm_bytes, void* stream)
+{
+    size_t max_vec = static_cast<size_t>(conv_bytes > ssm_bytes ? conv_bytes : ssm_bytes) / 16;
+    int gx = static_cast<int>((max_vec + 255) / 256);
+    if (gx < 1) gx = 1;
+    dim3 grid(gx, n);
+    copy_state_cond_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<void* const*>(snap_conv), static_cast<void* const*>(conv),
+        static_cast<void* const*>(snap_ssm), static_cast<void* const*>(ssm),
+        static_cast<const uint32_t*>(slot_ids), static_cast<const uint32_t*>(accepted),
+        n, K, static_cast<size_t>(conv_bytes), static_cast<size_t>(ssm_bytes));
+}
+
+__global__ void build_rollback_descs_kernel(
+    const uint32_t* __restrict__ accepted,
+    const uint32_t* __restrict__ slot_ids,
+    const uint32_t* __restrict__ pos_offsets,
+    void* const* __restrict__ conv_ptrs,
+    void* const* __restrict__ ssm_ptrs,
+    GdpSlotDesc* __restrict__ descs,
+    int n, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint32_t slot = slot_ids[i];
+    uint32_t acc = accepted[i];
+    descs[i].row0 = i * (K + 1);
+    descs[i].rows = (acc >= static_cast<uint32_t>(K)) ? 0 : static_cast<int>(acc + 1);
+    descs[i].start_pos = static_cast<int>(pos_offsets[i]);
+    descs[i].pad = 0;
+    descs[i].conv_state = conv_ptrs[slot];
+    descs[i].ssm_state = ssm_ptrs[slot];
+}
+
+extern "C" void nc_build_rollback_descs(
+    const void* accepted, const void* slot_ids, const void* pos_offsets,
+    const void* conv_ptrs, const void* ssm_ptrs, void* descs,
+    int n, int K, void* stream)
+{
+    int grid = (n + 63) / 64;
+    build_rollback_descs_kernel<<<grid, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(accepted), static_cast<const uint32_t*>(slot_ids),
+        static_cast<const uint32_t*>(pos_offsets), static_cast<void* const*>(conv_ptrs),
+        static_cast<void* const*>(ssm_ptrs), static_cast<GdpSlotDesc*>(descs), n, K);
+}
+
+__global__ void mtp_build_catchup_kernel(
+    const uint32_t* __restrict__ drafts_last,
+    const uint32_t* __restrict__ slot_ids,
+    const uint32_t* __restrict__ pos_offsets,
+    uint32_t* __restrict__ tokens_out,
+    uint32_t* __restrict__ row_slot,
+    uint32_t* __restrict__ row_pos,
+    int n, int K)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    tokens_out[i] = drafts_last[i];
+    row_slot[i] = slot_ids[i];
+    row_pos[i] = pos_offsets[i] + static_cast<uint32_t>(K) - 1u;
+}
+
+extern "C" void nc_mtp_build_catchup(
+    const void* drafts_last, const void* slot_ids, const void* pos_offsets,
+    void* tokens_out, void* row_slot, void* row_pos, int n, int K, void* stream)
+{
+    int grid = (n + 63) / 64;
+    mtp_build_catchup_kernel<<<grid, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(drafts_last), static_cast<const uint32_t*>(slot_ids),
+        static_cast<const uint32_t*>(pos_offsets), static_cast<uint32_t*>(tokens_out),
+        static_cast<uint32_t*>(row_slot), static_cast<uint32_t*>(row_pos), n, K);
+}
+
+__global__ void mtp_gather_catchup_hidden_kernel(
+    const bf16* __restrict__ final_hidden,
+    bf16* __restrict__ dst_hidden,
+    int n, int K, int D)
+{
+    int i = blockIdx.x;
+    if (i >= n) return;
+    int row = i * (K + 1) + K - 1;
+    const bf16* src = final_hidden + static_cast<int64_t>(row) * D;
+    bf16* dst = dst_hidden + static_cast<int64_t>(i) * D;
+    int nvec = D / 8;
+    const uint4* sp = reinterpret_cast<const uint4*>(src);
+    uint4* dp = reinterpret_cast<uint4*>(dst);
+    for (int j = threadIdx.x; j < nvec; j += blockDim.x) dp[j] = sp[j];
+}
+
+extern "C" void nc_mtp_gather_catchup_hidden(
+    const void* final_hidden, void* dst_hidden, int n, int K, int D, void* stream)
+{
+    mtp_gather_catchup_hidden_kernel<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(final_hidden), static_cast<bf16*>(dst_hidden), n, K, D);
 }

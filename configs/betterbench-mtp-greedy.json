@@ -1,0 +1,32 @@
+{
+  "temperature": 0,
+  "top_p": 1,
+  "top_k": 0,
+  "greedy": true,
+  "warmup": 1,
+  "runs_per_category": 5,
+  "unique_nonce": true,
+  "run_single_stream": true,
+  "concurrency_levels": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "concurrency_requests": 8,
+  "run_concurrency": true,
+  "run_prefill": true,
+  "prefill_depths": [
+    2000,
+    8000,
+    16000,
+    32000
+  ],
+  "prefill_runs": 1,
+  "prefill_warmup": 0,
+  "prefill_max_tokens": 16,
+  "prefill_ctx_margin": 256,
+  "run_cache": false,
+  "max_model_len": 32768,
+  "timeout_s": 600
+}

@@ -181,11 +181,11 @@ fn loadF32Vec(
     try copyTensorSlice(archive, name, 0, ptr, 0, bytes, host_buf);
 }
 
-fn loadExperts(
+fn loadExpertsPrefix(
     archive: *const st.Archive,
     allocs: *std.array_list.Managed(?*anyopaque),
     out: *config.MoeExperts,
-    ffn_sub: u32,
+    prefix: []const u8,
     host_buf: []u8,
 ) LoadError!void {
     const E = config.MOE_EXPERTS;
@@ -211,13 +211,13 @@ fn loadExperts(
     var e: u32 = 0;
     while (e < E) : (e += 1) {
         const base_off: u64 = @as(u64, e);
-        const n_w1 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w1.weight", .{ ffn_sub, e }) catch unreachable;
+        const n_w1 = std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.w1.weight", .{ prefix, e }) catch unreachable;
         try copyTensorSlice(archive, n_w1, 0, w1_ptr, base_off * per_w1, per_w1, host_buf);
-        const n_s1 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w1.weight_scale", .{ ffn_sub, e }) catch unreachable;
+        const n_s1 = std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.w1.weight_scale", .{ prefix, e }) catch unreachable;
         try copyTensorSlice(archive, n_s1, 0, s1_ptr, base_off * per_s1, per_s1, host_buf);
-        const n_w2 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w2.weight", .{ ffn_sub, e }) catch unreachable;
+        const n_w2 = std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.w2.weight", .{ prefix, e }) catch unreachable;
         try copyTensorSlice(archive, n_w2, 0, w2_ptr, base_off * per_w2, per_w2, host_buf);
-        const n_s2 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w2.weight_scale", .{ ffn_sub, e }) catch unreachable;
+        const n_s2 = std.fmt.bufPrint(&name_buf, "{s}.experts.{d}.w2.weight_scale", .{ prefix, e }) catch unreachable;
         try copyTensorSlice(archive, n_s2, 0, s2_ptr, base_off * per_s2, per_s2, host_buf);
     }
 }
@@ -419,10 +419,90 @@ pub fn loadAll(
                 const sw2s = arena.fmt("{s}.shared_experts.w2.qscale_weight", .{fpfx});
                 const sw2_pieces = [_]Piece{.{ .weight_name = sw2, .scale_name = sw2s, .row_offset = 0, .rows = config.DIM }};
                 try loadLinearMxfp8(&archive, allocs, &blk.moe.shared_w2, config.DIM, config.MOE_SHARED_HIDDEN, &sw2_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
-                try loadExperts(&archive, allocs, &blk.moe.experts, ffn_lid, host_buf);
+                var epfx_buf: [64]u8 = undefined;
+                const epfx = std.fmt.bufPrint(&epfx_buf, "layers.{d}", .{ffn_lid}) catch unreachable;
+                try loadExpertsPrefix(&archive, allocs, &blk.moe.experts, epfx, host_buf);
             }
         }
         w.blocks[bi] = blk;
+    }
+
+    // MTP draft layer (single layer, depth 3)
+    {
+        const pfx = "mtp_layers.0";
+        try loadBf16Vec(&archive, allocs, &w.mtp.mtp_norm, config.DIM, "mtp_norm.weight", host_buf);
+        try loadBf16Vec(&archive, allocs, &w.mtp.mtp_norm_e, config.DIM, "mtp_norm_e.weight", host_buf);
+        try loadBf16Vec(&archive, allocs, &w.mtp.mtp_norm_h, config.DIM, "mtp_norm_h.weight", host_buf);
+        const an = arena.fmt("{s}.attention_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.attn_norm, config.DIM, an, host_buf);
+        const fnw = arena.fmt("{s}.ffn_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.ffn_norm, config.DIM, fnw, host_buf);
+        const sn = arena.fmt("{s}.shortcut_moe_pre_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.shortcut_norm, config.DIM, sn, host_buf);
+
+        const ml_pieces = [_]Piece{.{ .weight_name = "mtp_linear.weight", .scale_name = "mtp_linear.qscale_weight", .row_offset = 0, .rows = config.DIM }};
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.mtp_linear, config.DIM, config.MTP_LINEAR_K, &ml_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+
+        const wq = arena.fmt("{s}.attention.wq.weight", .{pfx});
+        const wqs = arena.fmt("{s}.attention.wq.qscale_weight", .{pfx});
+        const wk = arena.fmt("{s}.attention.wk.weight", .{pfx});
+        const wks = arena.fmt("{s}.attention.wk.qscale_weight", .{pfx});
+        const wv = arena.fmt("{s}.attention.wv.weight", .{pfx});
+        const wvs = arena.fmt("{s}.attention.wv.qscale_weight", .{pfx});
+        const qkv_pieces = [_]Piece{
+            .{ .weight_name = wq, .scale_name = wqs, .row_offset = 0, .rows = config.SMQA_Q_DIM },
+            .{ .weight_name = wk, .scale_name = wks, .row_offset = config.SMQA_Q_DIM, .rows = config.SMQA_KV_DIM },
+            .{ .weight_name = wv, .scale_name = wvs, .row_offset = config.SMQA_Q_DIM + config.SMQA_KV_DIM, .rows = config.SMQA_KV_DIM },
+        };
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.smqa.wqkv, config.SMQA_QKV_DIM, config.DIM, &qkv_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+
+        const wo = arena.fmt("{s}.attention.wo.weight", .{pfx});
+        const wos = arena.fmt("{s}.attention.wo.qscale_weight", .{pfx});
+        const wo_pieces = [_]Piece{.{ .weight_name = wo, .scale_name = wos, .row_offset = 0, .rows = config.DIM }};
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.smqa.wo, config.DIM, config.SMQA_Q_DIM, &wo_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+
+        const iq = arena.fmt("{s}.attention.indexer.wq_b.weight", .{pfx});
+        const iqs = arena.fmt("{s}.attention.indexer.wq_b.qscale_weight", .{pfx});
+        const iq_pieces = [_]Piece{.{ .weight_name = iq, .scale_name = iqs, .row_offset = 0, .rows = config.DSA_Q_DIM }};
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.smqa.idx_wq_b, config.DSA_Q_DIM, config.DIM, &iq_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+
+        const ik = arena.fmt("{s}.attention.indexer.wk.weight", .{pfx});
+        const iwp = arena.fmt("{s}.attention.indexer.weights_proj.weight", .{pfx});
+        const ik_pieces = [_]Piece{
+            .{ .weight_name = ik, .row_offset = 0, .rows = config.DSA_HEAD_DIM },
+            .{ .weight_name = iwp, .row_offset = config.DSA_HEAD_DIM, .rows = config.DSA_HEADS },
+        };
+        try loadBf16Stacked(&archive, allocs, &w.mtp.smqa.idx_wk_wproj, config.DSA_KW_DIM, config.DIM, &ik_pieces, host_buf);
+
+        const qnw = arena.fmt("{s}.attention.indexer.q_input_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.smqa.idx_q_norm_w, config.DIM, qnw, host_buf);
+        const qnb = arena.fmt("{s}.attention.indexer.q_input_norm.bias", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.smqa.idx_q_norm_b, config.DIM, qnb, host_buf);
+        const knw = arena.fmt("{s}.attention.indexer.k_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.smqa.idx_k_norm_w, config.DSA_HEAD_DIM, knw, host_buf);
+        const knb = arena.fmt("{s}.attention.indexer.k_norm.bias", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.smqa.idx_k_norm_b, config.DSA_HEAD_DIM, knb, host_buf);
+
+        const gw = arena.fmt("{s}.gate.weight", .{pfx});
+        try loadBf16Direct(&archive, allocs, &w.mtp.moe.gate_weight, config.MOE_EXPERTS, config.DIM, gw, host_buf);
+        const rb = arena.fmt("{s}.router_biases", .{pfx});
+        try loadF32Vec(&archive, allocs, &w.mtp.moe.router_biases, config.MOE_EXPERTS, rb, host_buf);
+        const rd = arena.fmt("{s}.routed_expert_down_proj.weight", .{pfx});
+        try loadBf16Direct(&archive, allocs, &w.mtp.moe.routed_down, config.MOE_LATENT_DIM, config.DIM, rd, host_buf);
+        const rn = arena.fmt("{s}.routed_expert_norm.weight", .{pfx});
+        try loadBf16Vec(&archive, allocs, &w.mtp.moe.routed_norm, config.MOE_LATENT_DIM, rn, host_buf);
+        const ru = arena.fmt("{s}.routed_expert_up_proj.weight", .{pfx});
+        try loadBf16Direct(&archive, allocs, &w.mtp.moe.routed_up, config.DIM, config.MOE_LATENT_DIM, ru, host_buf);
+        const sw1 = arena.fmt("{s}.shared_experts.w1.weight", .{pfx});
+        const sw1s = arena.fmt("{s}.shared_experts.w1.qscale_weight", .{pfx});
+        const sw1_pieces = [_]Piece{.{ .weight_name = sw1, .scale_name = sw1s, .row_offset = 0, .rows = config.MOE_SHARED_HIDDEN }};
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.moe.shared_w1, config.MOE_SHARED_HIDDEN, config.DIM, &sw1_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+        const sw2 = arena.fmt("{s}.shared_experts.w2.weight", .{pfx});
+        const sw2s = arena.fmt("{s}.shared_experts.w2.qscale_weight", .{pfx});
+        const sw2_pieces = [_]Piece{.{ .weight_name = sw2, .scale_name = sw2s, .row_offset = 0, .rows = config.DIM }};
+        try loadLinearMxfp8(&archive, allocs, &w.mtp.moe.shared_w2, config.DIM, config.MOE_SHARED_HIDDEN, &sw2_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
+        try loadExpertsPrefix(&archive, allocs, &w.mtp.moe.experts, pfx, host_buf);
+        w.mtp.moe.shortcut_norm = w.mtp.shortcut_norm;
     }
     return w;
 }

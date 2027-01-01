@@ -8,9 +8,10 @@ const libc = @import("libc.zig");
 const MAX_SLOTS = config.MAX_SLOTS;
 const MAX_CHUNK_ROWS = config.MAX_CHUNK_ROWS;
 const MAX_DRAFT_WIDTH: u32 = 3;
-const MAX_VERIFY_ROWS: u32 = 16;
+const MAX_VERIFY_ROWS: u32 = 32;
 const KV_PAGE_TOKENS: u32 = 256;
 const SUPPORTED_FLAGS: u32 = abi.SF_STEP_FLAG_DETERMINISTIC |
+    abi.SF_STEP_FLAG_USE_MTP |
     abi.SF_STEP_FLAG_RETURN_TOPK |
     abi.SF_STEP_FLAG_CAPTURE_PHASE |
     abi.SF_STEP_FLAG_ALL_ROW_LOGITS |
@@ -18,6 +19,45 @@ const SUPPORTED_FLAGS: u32 = abi.SF_STEP_FLAG_DETERMINISTIC |
 
 const CoreError = error{ OutOfMemory, Cuda, Invalid };
 threadlocal var g_thread_err: [256]u8 = @splat(0);
+
+const PROF_CAP: u32 = 1024;
+const MAX_GRAPHS: u32 = 128;
+const PHASE_COUNT: u32 = 28;
+const PHASE_NAMES = [_][:0]const u8{
+    "embed", "gdp_qkv", "gdp_conv", "gdp_ssm", "gdp_norm", "gdp_wo", "wide_norm",
+    "smqa_idx", "smqa_attn", "smqa_wo", "moe_shared", "moe_router", "moe_dispatch",
+    "moe_w1", "moe_w2", "moe_reduce", "moe_up", "dense", "lm_head", "argmax",
+    "host_copy", "other", "mtp_draft", "mtp_head", "mtp_verify", "mtp_rollback",
+    "mtp_catchup", "mtp_other",
+};
+const P_EMBED: u32 = 0;
+const P_GDP_QKV: u32 = 1;
+const P_GDP_CONV: u32 = 2;
+const P_GDP_SSM: u32 = 3;
+const P_GDP_NORM: u32 = 4;
+const P_GDP_WO: u32 = 5;
+const P_WIDE: u32 = 6;
+const P_SMQA_IDX: u32 = 7;
+const P_SMQA_ATTN: u32 = 8;
+const P_SMQA_WO: u32 = 9;
+const P_MOE_SHARED: u32 = 10;
+const P_MOE_ROUTER: u32 = 11;
+const P_MOE_DISPATCH: u32 = 12;
+const P_MOE_W1: u32 = 13;
+const P_MOE_W2: u32 = 14;
+const P_MOE_REDUCE: u32 = 15;
+const P_MOE_UP: u32 = 16;
+const P_DENSE: u32 = 17;
+const P_LMHEAD: u32 = 18;
+const P_ARGMAX: u32 = 19;
+const P_HOST: u32 = 20;
+const P_OTHER: u32 = 21;
+const P_MTP_DRAFT: u32 = 22;
+const P_MTP_HEAD: u32 = 23;
+const P_MTP_VERIFY: u32 = 24;
+const P_MTP_ROLLBACK: u32 = 25;
+const P_MTP_CATCHUP: u32 = 26;
+const P_MTP_OTHER: u32 = 27;
 
 fn writeCStr(dst: []u8, src: []const u8) void {
     @memset(dst, 0);
@@ -69,6 +109,7 @@ const Slot = struct {
     ssm_state: ?[*]f32 = null,
     snap_conv: ?[*]u16 = null,
     snap_ssm: ?[*]f32 = null,
+    mtp_hidden: ?[*]u16 = null,
 };
 
 const CoreState = struct {
@@ -78,6 +119,9 @@ const CoreState = struct {
     device_index: u32,
     flags: u32,
     stream: cuda.Stream = null,
+    stream2: cuda.Stream = null,
+    moe_fork_evs: [40]?*anyopaque = std.mem.zeroes([40]?*anyopaque),
+    moe_join_evs: [40]?*anyopaque = std.mem.zeroes([40]?*anyopaque),
     weights: config.Weights = .{},
     weights_loaded: bool = false,
     allocs: std.array_list.Managed(?*anyopaque),
@@ -121,6 +165,7 @@ const CoreState = struct {
     moe_group_counts: ?[*]u32 = null,
     moe_group_offsets: ?[*]u32 = null,
     moe_group_cursor: ?[*]u32 = null,
+    moe_active_experts: ?[*]i32 = null,
     moe_group_token: ?[*]u32 = null,
     moe_group_slot: ?[*]u32 = null,
     moe_group_weight: ?[*]f32 = null,
@@ -144,7 +189,122 @@ const CoreState = struct {
     out_top_ids_dev: ?[*]u32 = null,
     out_top_logits_dev: ?[*]f32 = null,
     out_lse_dev: ?[*]f32 = null,
+    pca_vr: ?[*]u16 = null,
+    pca_u_fp8: ?[*]u8 = null,
+    pca_u_scale: ?[*]f32 = null,
+    pca_enabled: bool = false,
+    mtp_embed: ?[*]u16 = null,
+    mtp_concat: ?[*]u16 = null,
+    mtp_res: ?[*]u16 = null,
+    mtp_hidden_cur: ?[*]u16 = null,
+    mtp_anchor_dev: ?[*]u32 = null,
+    mtp_pos_dev: ?[*]u32 = null,
+    mtp_slot_ids_dev: ?[*]u32 = null,
+    draft_tokens_dev: ?[*]u32 = null,
+    draft_short_ids_dev: ?[*]i32 = null,
+    draft_short_probs_dev: ?[*]f32 = null,
+    pca_h_proj: ?[*]f32 = null,
+    pca_approx: ?[*]f32 = null,
+    pca_short_ids: ?[*]i32 = null,
+    pca_short_logits: ?[*]f32 = null,
+    pca_topk_temp_dev: ?[*]u8 = null,
+    pca_sort_keys_dev: ?[*]f32 = null,
+    pca_sort_vals_dev: ?[*]i32 = null,
+    pca_sort_in_vals_dev: ?[*]i32 = null,
+    argmax_partial_vals_dev: ?[*]f32 = null,
+    argmax_partial_ids_dev: ?[*]i32 = null,
+    accepted_dev: ?[*]u32 = null,
+    out_accepted_counts_dev: ?[*]u32 = null,
+    verify_target_dev: ?[*]u32 = null,
+    gdp_save_qkv: ?[*]u16 = null,
+    gdp_save_db: ?[*]u16 = null,
+    slot_conv_ptrs_dev: ?[*]?*anyopaque = null,
+    slot_ssm_ptrs_dev: ?[*]?*anyopaque = null,
+    slot_snap_conv_ptrs_dev: ?[*]?*anyopaque = null,
+    slot_snap_ssm_ptrs_dev: ?[*]?*anyopaque = null,
+    slot_mtp_hidden_ptrs_dev: ?[*]?*anyopaque = null,
+    rollback_descs_dev: ?[*]config.GdpSlotDesc = null,
+    slot_sampling_dev: ?[*]abi.SfSlotSamplingParamsV1 = null,
+    target_top_ids_dev: ?[*]u32 = null,
+    target_top_logits_dev: ?[*]f32 = null,
+    target_top_lse_dev: ?[*]f32 = null,
+    prof_events: ?[*]?*anyopaque = null,
+    prof_active: bool = false,
+    prof_event_count: u32 = 0,
+    prof_ev_phase: [PROF_CAP]u16 = std.mem.zeroes([PROF_CAP]u16),
+    prof_ev_launches: [PROF_CAP]u32 = std.mem.zeroes([PROF_CAP]u32),
+    prof_phase_ns: [PHASE_COUNT]u64 = std.mem.zeroes([PHASE_COUNT]u64),
+    prof_phase_launches: [PHASE_COUNT]u32 = std.mem.zeroes([PHASE_COUNT]u32),
+    prof_phase_used: [PHASE_COUNT]bool = std.mem.zeroes([PHASE_COUNT]bool),
+    prof_host_ns: u64 = 0,
+    capturing: bool = false,
+    last_graphs_replayed: u32 = 0,
+    graph_keys: [MAX_GRAPHS]u64 = std.mem.zeroes([MAX_GRAPHS]u64),
+    graph_execs: [MAX_GRAPHS]?*anyopaque = std.mem.zeroes([MAX_GRAPHS]?*anyopaque),
+    graph_count: u32 = 0,
 };
+
+fn profEnsureEvents(state: *CoreState) void {
+    if (state.prof_events != null) return;
+    const arr = state.allocator.alloc(?*anyopaque, PROF_CAP) catch return;
+    var i: u32 = 0;
+    while (i < PROF_CAP) : (i += 1) {
+        var ev: ?*anyopaque = null;
+        if (cuda.cudaEventCreate(&ev) != 0 or ev == null) {
+            arr[i] = null;
+        } else {
+            arr[i] = ev;
+        }
+    }
+    state.prof_events = arr.ptr;
+}
+
+fn profBegin(state: *CoreState) void {
+    if (!state.prof_active) return;
+    profEnsureEvents(state);
+    if (state.prof_events == null) return;
+    state.prof_event_count = 0;
+    state.prof_host_ns = 0;
+    var i: u32 = 0;
+    while (i < PHASE_COUNT) : (i += 1) {
+        state.prof_phase_ns[i] = 0;
+        state.prof_phase_launches[i] = 0;
+        state.prof_phase_used[i] = false;
+    }
+    _ = cuda.cudaEventRecord(state.prof_events.?[0], state.stream);
+}
+
+fn profMark(state: *CoreState, phase: u32, launches: u32) void {
+    if (!state.prof_active or state.capturing) return;
+    if (state.prof_events == null) return;
+    const n = state.prof_event_count;
+    if (n + 1 >= PROF_CAP) return;
+    _ = cuda.cudaEventRecord(state.prof_events.?[n + 1], state.stream);
+    state.prof_ev_phase[n] = @intCast(phase);
+    state.prof_ev_launches[n] = launches;
+    state.prof_event_count = n + 1;
+}
+
+fn profEnd(state: *CoreState) void {
+    if (!state.prof_active) return;
+    if (state.prof_events == null or state.prof_event_count == 0) return;
+    const n = state.prof_event_count;
+    _ = cuda.cudaEventSynchronize(state.prof_events.?[n]);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        var ms: f32 = 0;
+        if (cuda.cudaEventElapsedTime(&ms, state.prof_events.?[i], state.prof_events.?[i + 1]) == 0) {
+            const ph: u32 = state.prof_ev_phase[i];
+            if (ph < PHASE_COUNT) {
+                state.prof_phase_ns[ph] += @intFromFloat(@as(f64, ms) * 1e6);
+                state.prof_phase_launches[ph] += state.prof_ev_launches[i];
+                state.prof_phase_used[ph] = true;
+            }
+        }
+    }
+    state.prof_phase_ns[P_HOST] += state.prof_host_ns;
+    state.prof_phase_used[P_HOST] = true;
+}
 
 fn allocScratchTyped(state: *CoreState, comptime T: type, bytes: usize) CoreError!?[*]T {
     var raw: ?*anyopaque = null;
@@ -191,6 +351,7 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_group_counts = try allocScratchTyped(state, u32, config.MOE_EXPERTS * 4);
     state.moe_group_offsets = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
     state.moe_group_cursor = try allocScratchTyped(state, u32, config.MOE_EXPERTS * 4);
+    state.moe_active_experts = try allocScratchTyped(state, i32, config.MOE_EXPERTS * 4);
     state.moe_group_token = try allocScratchTyped(state, u32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_group_slot = try allocScratchTyped(state, u32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_group_weight = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * 4);
@@ -214,6 +375,42 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.out_top_ids_dev = try allocScratchTyped(state, u32, @as(usize, config.LOGIT_CHUNK_ROWS) * config.MAX_TOPK * 4);
     state.out_top_logits_dev = try allocScratchTyped(state, f32, @as(usize, config.LOGIT_CHUNK_ROWS) * config.MAX_TOPK * 4);
     state.out_lse_dev = try allocScratchTyped(state, f32, @as(usize, config.LOGIT_CHUNK_ROWS) * 4);
+    state.mtp_embed = try allocScratchTyped(state, u16, @as(usize, T) * D * 2);
+    state.mtp_concat = try allocScratchTyped(state, u16, @as(usize, T) * 2 * D * 2);
+    state.mtp_res = try allocScratchTyped(state, u16, @as(usize, T) * D * 2);
+    state.mtp_hidden_cur = try allocScratchTyped(state, u16, @as(usize, T) * D * 2);
+    state.mtp_anchor_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * 4);
+    state.mtp_pos_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * 4);
+    state.mtp_slot_ids_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * 4);
+    state.draft_tokens_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * config.MTP_MAX_DRAFT * 4);
+    state.draft_short_ids_dev = try allocScratchTyped(state, i32, @as(usize, MAX_SLOTS) * config.MTP_MAX_DRAFT * config.PCA_SHORTLIST * 4);
+    state.draft_short_probs_dev = try allocScratchTyped(state, f32, @as(usize, MAX_SLOTS) * config.MTP_MAX_DRAFT * config.PCA_SHORTLIST * 4);
+    state.pca_h_proj = try allocScratchTyped(state, f32, @as(usize, MAX_SLOTS) * config.PCA_RANK * 4);
+    state.pca_approx = try allocScratchTyped(state, f32, @as(usize, MAX_SLOTS) * config.VOCAB_SIZE * 4);
+    state.pca_short_ids = try allocScratchTyped(state, i32, @as(usize, MAX_SLOTS) * config.PCA_SHORTLIST * 4);
+    state.pca_short_logits = try allocScratchTyped(state, f32, @as(usize, MAX_SLOTS) * config.PCA_SHORTLIST * 4);
+    state.pca_topk_temp_dev = try allocScratchTyped(state, u8, 4 * 1024 * 1024);
+    state.pca_sort_keys_dev = try allocScratchTyped(state, f32, @as(usize, config.VOCAB_SIZE) * 4);
+    state.pca_sort_vals_dev = try allocScratchTyped(state, i32, @as(usize, config.VOCAB_SIZE) * 4);
+    state.pca_sort_in_vals_dev = try allocScratchTyped(state, i32, @as(usize, config.VOCAB_SIZE) * 4);
+    state.argmax_partial_vals_dev = try allocScratchTyped(state, f32, @as(usize, MAX_VERIFY_ROWS) * 64 * 4);
+    state.argmax_partial_ids_dev = try allocScratchTyped(state, i32, @as(usize, MAX_VERIFY_ROWS) * 64 * 4);
+    cuda.nc_fill_indices(@ptrCast(state.pca_sort_in_vals_dev.?), @intCast(config.VOCAB_SIZE), state.stream);
+    state.accepted_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * 4);
+    state.out_accepted_counts_dev = try allocScratchTyped(state, u32, @as(usize, MAX_SLOTS) * 4);
+    state.verify_target_dev = try allocScratchTyped(state, u32, @as(usize, MAX_VERIFY_ROWS) * 4);
+    state.gdp_save_qkv = try allocScratchTyped(state, u16, @as(usize, config.N_GDP) * MAX_VERIFY_ROWS * config.GDP_CONV_DIM * 2);
+    state.gdp_save_db = try allocScratchTyped(state, u16, @as(usize, config.N_GDP) * MAX_VERIFY_ROWS * config.GDP_DB_DIM * 2);
+    state.slot_conv_ptrs_dev = try allocScratchTyped(state, ?*anyopaque, @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque));
+    state.slot_ssm_ptrs_dev = try allocScratchTyped(state, ?*anyopaque, @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque));
+    state.slot_snap_conv_ptrs_dev = try allocScratchTyped(state, ?*anyopaque, @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque));
+    state.slot_snap_ssm_ptrs_dev = try allocScratchTyped(state, ?*anyopaque, @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque));
+    state.slot_mtp_hidden_ptrs_dev = try allocScratchTyped(state, ?*anyopaque, @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque));
+    state.rollback_descs_dev = try allocScratchTyped(state, config.GdpSlotDesc, @as(usize, MAX_SLOTS) * @sizeOf(config.GdpSlotDesc));
+    state.slot_sampling_dev = try allocScratchTyped(state, abi.SfSlotSamplingParamsV1, @as(usize, MAX_SLOTS) * @sizeOf(abi.SfSlotSamplingParamsV1));
+    state.target_top_ids_dev = try allocScratchTyped(state, u32, @as(usize, MAX_VERIFY_ROWS) * 64 * 4);
+    state.target_top_logits_dev = try allocScratchTyped(state, f32, @as(usize, MAX_VERIFY_ROWS) * 64 * 4);
+    state.target_top_lse_dev = try allocScratchTyped(state, f32, @as(usize, MAX_VERIFY_ROWS) * 4);
 }
 
 fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
@@ -240,6 +437,12 @@ fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
     raw = null;
     if (cuda.cudaMalloc(&raw, ssm_bytes) != 0 or raw == null) return error.OutOfMemory;
     s.snap_ssm = @ptrCast(@alignCast(raw.?));
+    raw = null;
+    const mtp_h_bytes: usize = @as(usize, config.DIM) * 2;
+    if (cuda.cudaMalloc(&raw, mtp_h_bytes) != 0 or raw == null) return error.OutOfMemory;
+    s.mtp_hidden = @ptrCast(@alignCast(raw.?));
+    raw = null;
+    try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.mtp_hidden.?), 0, mtp_h_bytes, state.stream));
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.conv_state.?), 0, conv_bytes, state.stream));
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.ssm_state.?), 0, ssm_bytes, state.stream));
     try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.kv_base.?), 0, kv_bytes, state.stream));
@@ -255,12 +458,14 @@ fn slotFreeBuffers(state: *CoreState, slot_id: u32) void {
     freePtr(@ptrCast(s.ssm_state));
     freePtr(@ptrCast(s.snap_conv));
     freePtr(@ptrCast(s.snap_ssm));
+    freePtr(@ptrCast(s.mtp_hidden));
     s.kv_base = null;
     s.idx_base = null;
     s.conv_state = null;
     s.ssm_state = null;
     s.snap_conv = null;
     s.snap_ssm = null;
+    s.mtp_hidden = null;
 }
 
 fn slotResetState(state: *CoreState, slot_id: u32) CoreError!void {
@@ -273,6 +478,7 @@ fn slotResetState(state: *CoreState, slot_id: u32) CoreError!void {
     if (s.ssm_state != null) try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.ssm_state.?), 0, ssm_bytes, state.stream));
     if (s.kv_base != null) try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.kv_base.?), 0, kv_bytes, state.stream));
     if (s.idx_base != null) try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.idx_base.?), 0, idx_bytes, state.stream));
+    if (s.mtp_hidden != null) try cudaCheck(cuda.cudaMemsetAsync(@ptrCast(s.mtp_hidden.?), 0, @as(usize, config.DIM) * 2, state.stream));
     try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
     s.seq_len = 0;
     s.pending_verify = 0;
@@ -288,7 +494,6 @@ fn slotSnapshotState(state: *CoreState, slot_id: u32) CoreError!void {
     const ssm_bytes: usize = @as(usize, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4;
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.snap_conv.?), @ptrCast(s.conv_state.?), conv_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.snap_ssm.?), @ptrCast(s.ssm_state.?), ssm_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
-    try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
     s.snap_seq_len = s.seq_len;
     s.snap_valid = true;
 }
@@ -299,7 +504,6 @@ fn slotRestoreSnapshotState(state: *CoreState, slot_id: u32) CoreError!void {
     const ssm_bytes: usize = @as(usize, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4;
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.conv_state.?), @ptrCast(s.snap_conv.?), conv_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
     try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(s.ssm_state.?), @ptrCast(s.snap_ssm.?), ssm_bytes, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
-    try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
     s.seq_len = s.snap_seq_len;
 }
 
@@ -310,44 +514,29 @@ fn optMut(p: anytype) ?*anyopaque {
     return if (p) |q| @ptrCast(q) else null;
 }
 
-fn runDsaLongRows(
+fn runDsaLongRowsDevice(
     state: *CoreState,
     total_rows: u32,
-    row_pos_host: []const u32,
-    row_slot_host: []const u32,
     layer_idx: u32,
-) CoreError!void {
-    var long_rows: [MAX_CHUNK_ROWS]u32 = undefined;
-    var n_long: u32 = 0;
-    var r: u32 = 0;
-    while (r < total_rows) : (r += 1) {
-        if (row_pos_host[r] + 1 > config.DSA_TOPK) {
-            long_rows[n_long] = r;
-            n_long += 1;
-        }
-    }
-    var start: u32 = 0;
-    while (start < n_long) {
-        const sub: u32 = @min(config.DSA_SUBROWS, n_long - start);
-        var max_valid: u32 = 0;
-        var sub_pos_host: [config.DSA_SUBROWS]u32 = undefined;
-        var sub_slot_host: [config.DSA_SUBROWS]u32 = undefined;
-        var i: u32 = 0;
-        while (i < sub) : (i += 1) {
-            const row_idx = long_rows[start + i];
-            const pos = row_pos_host[row_idx];
-            sub_pos_host[i] = pos;
-            sub_slot_host[i] = row_slot_host[row_idx];
-            if (pos + 1 > max_valid) max_valid = pos + 1;
-            const qsrc = state.idx_q_fp8.? + @as(usize, row_idx) * config.DSA_Q_DIM;
-            const qdst = state.dsa_q_fp8_dev.? + @as(usize, i) * config.DSA_Q_DIM;
-            try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(qdst), @ptrCast(qsrc), config.DSA_Q_DIM, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
-            const wsrc = state.idx_weights.? + @as(usize, row_idx) * config.DSA_HEADS;
-            const wdst = state.dsa_weights_dev.? + @as(usize, i) * config.DSA_HEADS;
-            try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(wdst), @ptrCast(wsrc), config.DSA_HEADS * 4, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
-        }
-        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.dsa_row_pos_dev.?), @ptrCast(&sub_pos_host), @as(usize, sub) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
-        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.dsa_row_slot_dev.?), @ptrCast(&sub_slot_host), @as(usize, sub) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    dsa_grid_blocks: u32,
+) void {
+    var row0: u32 = 0;
+    while (row0 < total_rows) : (row0 += config.DSA_SUBROWS) {
+        const sub: u32 = @min(config.DSA_SUBROWS, total_rows - row0);
+        cuda.nc_dsa_gather_subrows(
+            @ptrCast(state.idx_q_fp8.?),
+            @ptrCast(state.idx_weights.?),
+            @ptrCast(state.row_pos_dev.?),
+            @ptrCast(state.row_slot_dev.?),
+            @ptrCast(state.dsa_q_fp8_dev.?),
+            @ptrCast(state.dsa_weights_dev.?),
+            @ptrCast(state.dsa_row_pos_dev.?),
+            @ptrCast(state.dsa_row_slot_dev.?),
+            @intCast(row0),
+            @intCast(sub),
+            @intCast(config.DSA_HEADS),
+            state.stream,
+        );
         cuda.nc_dsa_score(
             @ptrCast(state.dsa_q_fp8_dev.?),
             @ptrCast(state.dsa_weights_dev.?),
@@ -360,7 +549,7 @@ fn runDsaLongRows(
             @intCast(layer_idx),
             @intCast(config.NUM_SMQA_LAYERS),
             @intCast(config.DSA_HEADS),
-            @intCast(max_valid),
+            @intCast(dsa_grid_blocks),
             state.stream,
         );
         cuda.nc_select_topk(
@@ -372,19 +561,48 @@ fn runDsaLongRows(
             @intCast(config.DSA_TOPK),
             state.stream,
         );
-        try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
-        i = 0;
-        while (i < sub) : (i += 1) {
-            const row_idx = long_rows[start + i];
-            const src = state.dsa_topk_tmp_dev.? + @as(usize, i) * config.DSA_TOPK;
-            const dst = state.idx_topk.? + @as(usize, row_idx) * config.DSA_TOPK;
-            try cudaCheck(cuda.cudaMemcpy(@ptrCast(dst), @ptrCast(src), config.DSA_TOPK * 4, cuda.MEMCPY_DEVICE_TO_DEVICE));
-        }
-        start += sub;
+        cuda.nc_dsa_scatter_topk(
+            @ptrCast(state.dsa_topk_tmp_dev.?),
+            @ptrCast(state.idx_topk.?),
+            @intCast(row0),
+            @intCast(sub),
+            @intCast(config.DSA_TOPK),
+            state.stream,
+        );
     }
 }
 
-fn forwardBatch(
+fn uploadSlotPtrs(state: *CoreState) CoreError!void {
+    var kv_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var idx_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var si: u32 = 0;
+    while (si < state.max_slots) : (si += 1) {
+        kv_host[si] = @ptrCast(state.slots[si].kv_base);
+        idx_host[si] = @ptrCast(state.slots[si].idx_base);
+    }
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(&kv_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_idx_ptrs_dev.?), @ptrCast(&idx_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    var conv_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var ssm_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var snap_conv_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var snap_ssm_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var mtp_h_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    si = 0;
+    while (si < state.max_slots) : (si += 1) {
+        conv_host[si] = @ptrCast(state.slots[si].conv_state);
+        ssm_host[si] = @ptrCast(state.slots[si].ssm_state);
+        snap_conv_host[si] = @ptrCast(state.slots[si].snap_conv);
+        snap_ssm_host[si] = @ptrCast(state.slots[si].snap_ssm);
+        mtp_h_host[si] = @ptrCast(state.slots[si].mtp_hidden);
+    }
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_conv_ptrs_dev.?), @ptrCast(&conv_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_ssm_ptrs_dev.?), @ptrCast(&ssm_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_snap_conv_ptrs_dev.?), @ptrCast(&snap_conv_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_snap_ssm_ptrs_dev.?), @ptrCast(&snap_ssm_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @ptrCast(&mtp_h_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+}
+
+fn uploadStepInputs(
     state: *CoreState,
     total_rows: u32,
     num_descs: u32,
@@ -397,17 +615,70 @@ fn forwardBatch(
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_slot_dev.?), @ptrCast(row_slot_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_pos_dev.?), @ptrCast(row_pos_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_descs_dev.?), @ptrCast(descs_host.ptr), @as(usize, num_descs) * @sizeOf(config.GdpSlotDesc), cuda.MEMCPY_HOST_TO_DEVICE));
+    try uploadSlotPtrs(state);
+    profMark(state, P_HOST, 0);
+}
 
-    var kv_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
-    var idx_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
-    var si: u32 = 0;
-    while (si < state.max_slots) : (si += 1) {
-        kv_host[si] = @ptrCast(state.slots[si].kv_base);
-        idx_host[si] = @ptrCast(state.slots[si].idx_base);
+fn anyLongRow(row_pos_host: []const u32) bool {
+    for (row_pos_host) |p| {
+        if (p + 1 > config.DSA_TOPK) return true;
     }
-    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(&kv_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
-    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_idx_ptrs_dev.?), @ptrCast(&idx_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    return false;
+}
 
+fn computeDsaGrid(row_pos_host: []const u32) u32 {
+    var max_valid: u32 = 1;
+    for (row_pos_host) |p| {
+        if (p + 1 > max_valid) max_valid = p + 1;
+    }
+    return @max(@as(u32, 1), (max_valid + 255) / 256);
+}
+
+fn dsaGridForMax(max_valid: u32) u32 {
+    return @max(@as(u32, 1), (max_valid + 255) / 256);
+}
+
+fn dsaFixedGridBlocks(state: *const CoreState) u32 {
+    const blocks = (state.max_seq_len + 255) / 256;
+    return @min(@as(u32, 256), @max(@as(u32, 1), blocks));
+}
+
+fn launchSharedExpert(state: *CoreState, blk: *const config.BlockWeights, total_rows: u32, stream: cuda.Stream) void {
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.normed_ffn.?), @ptrCast(blk.moe.shared_w1.data.?), @ptrCast(blk.moe.shared_w1.scale.?), @ptrCast(state.shared_inter.?), @intCast(total_rows), @intCast(config.MOE_SHARED_HIDDEN), @intCast(config.DIM), stream);
+    cuda.nc_clamped_relu2(@ptrCast(state.shared_inter.?), @ptrCast(state.shared_inter.?), @as(i64, @intCast(total_rows)) * @as(i64, config.MOE_SHARED_HIDDEN), config.CLAMP_SCALE, stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.shared_inter.?), @ptrCast(blk.moe.shared_w2.data.?), @ptrCast(blk.moe.shared_w2.scale.?), @ptrCast(state.shared_out.?), @intCast(total_rows), @intCast(config.DIM), @intCast(config.MOE_SHARED_HIDDEN), stream);
+    profMark(state, P_MOE_SHARED, 3);
+}
+
+fn launchRoutedMoe(state: *CoreState, blk: *const config.BlockWeights, total_rows: u32, stream: cuda.Stream) void {
+    cuda.nc_linear_bf16_f32(@ptrCast(state.normed_b.?), @ptrCast(blk.moe.gate_weight.data.?), @ptrCast(state.moe_router_logits.?), @intCast(total_rows), @intCast(config.MOE_EXPERTS), @intCast(config.DIM), stream);
+    cuda.nc_sigmoid_bias_topk(@ptrCast(state.moe_router_logits.?), @ptrCast(blk.moe.router_biases.?), @ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @intCast(total_rows), @intCast(config.MOE_EXPERTS), @intCast(config.MOE_TOPK), config.MOE_ROUTED_SCALE, 0, stream);
+    profMark(state, P_MOE_ROUTER, 2);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.normed_b.?), @ptrCast(blk.moe.routed_down.data.?), @ptrCast(state.moe_latent_in.?), @intCast(total_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.DIM), stream);
+    const total_assign: u32 = total_rows * config.MOE_TOPK;
+    const max_active: u32 = @min(config.MOE_EXPERTS, total_assign);
+    cuda.nc_moe_dispatch_fused(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_active_experts.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), @intCast(max_active), stream);
+    profMark(state, P_MOE_DISPATCH, 1);
+    cuda.nc_moe_w1_grouped(@ptrCast(state.moe_latent_in.?), @ptrCast(blk.moe.experts.w1_data.?), @ptrCast(blk.moe.experts.w1_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_inter.?), @intCast(total_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), config.CLAMP_SCALE, @intCast(config.MOE_EXPERTS), @intCast(max_active), stream);
+    profMark(state, P_MOE_W1, 1);
+    cuda.nc_moe_w2_grouped(@ptrCast(state.moe_inter.?), @ptrCast(blk.moe.experts.w2_data.?), @ptrCast(blk.moe.experts.w2_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_assign_out.?), @intCast(total_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), @intCast(config.MOE_EXPERTS), @intCast(max_active), stream);
+    profMark(state, P_MOE_W2, 1);
+    cuda.nc_moe_reduce_topk(@ptrCast(state.moe_assign_out.?), @ptrCast(state.moe_accum_f32.?), @intCast(total_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_TOPK), stream);
+    cuda.nc_f32_to_bf16(@ptrCast(state.moe_accum_f32.?), @ptrCast(state.moe_latent_o.?), @as(i64, @intCast(total_rows)) * @as(i64, config.MOE_LATENT_DIM), stream);
+    profMark(state, P_MOE_REDUCE, 2);
+    cuda.nc_rmsnorm(@ptrCast(state.moe_latent_o.?), @ptrCast(blk.moe.routed_norm.?), @ptrCast(state.moe_latent_n.?), @intCast(total_rows), @intCast(config.MOE_LATENT_DIM), config.NORM_EPS, stream);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.moe_latent_n.?), @ptrCast(blk.moe.routed_up.data.?), @ptrCast(state.routed_out.?), @intCast(total_rows), @intCast(config.DIM), @intCast(config.MOE_LATENT_DIM), stream);
+    profMark(state, P_MOE_UP, 2);
+}
+
+fn forwardBatchCore(
+    state: *CoreState,
+    total_rows: u32,
+    num_descs: u32,
+    long_ctx: bool,
+    dsa_grid_blocks: u32,
+    save_gdp: bool,
+) CoreError!void {
     cuda.nc_embed_wide_init(
         @ptrCast(state.d_tokens_dev.?),
         @ptrCast(state.weights.tok_embeddings.?),
@@ -417,6 +688,7 @@ fn forwardBatch(
         @intCast(config.NUM_RESIDUAL_STREAMS),
         state.stream,
     );
+    profMark(state, P_EMBED, 1);
 
     const blk0 = &state.weights.blocks[0];
     cuda.nc_wide_read_rmsnorm(
@@ -443,6 +715,7 @@ fn forwardBatch(
             state.stream,
         );
     }
+    profMark(state, P_WIDE, if (blk0.spec.ffn == .moe) 2 else 1);
 
     var bi: u32 = 0;
     while (bi < config.N_BLOCKS) : (bi += 1) {
@@ -468,6 +741,14 @@ fn forwardBatch(
                 @intCast(config.DIM),
                 state.stream,
             );
+            if (save_gdp) {
+                const gidx: usize = @intCast(spec.gdp_idx);
+                const qkv_dst = state.gdp_save_qkv.? + gidx * @as(usize, MAX_VERIFY_ROWS) * config.GDP_CONV_DIM;
+                const db_dst = state.gdp_save_db.? + gidx * @as(usize, MAX_VERIFY_ROWS) * config.GDP_DB_DIM;
+                cuda.nc_copy_rows_strided(@ptrCast(state.gdp_qkv_gate.?), @intCast(config.GDP_QKVG_DIM), @ptrCast(qkv_dst), @intCast(config.GDP_CONV_DIM), @intCast(total_rows), @intCast(config.GDP_CONV_DIM), state.stream);
+                try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(db_dst), @ptrCast(state.gdp_dec_beta.?), @as(usize, total_rows) * config.GDP_DB_DIM * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+            }
+            profMark(state, P_GDP_QKV, 2);
             cuda.nc_gdp_causal_conv1d_silu_slots(
                 @ptrCast(state.gdp_qkv_gate.?),
                 @intCast(config.GDP_QKVG_DIM),
@@ -479,6 +760,7 @@ fn forwardBatch(
                 @intCast(config.GDP_CONV_DIM),
                 state.stream,
             );
+            profMark(state, P_GDP_CONV, 1);
             cuda.nc_gdp_householder3_slots(
                 @ptrCast(state.gdp_qkv_conv.?),
                 @ptrCast(state.gdp_dec_beta.?),
@@ -492,6 +774,7 @@ fn forwardBatch(
                 config.GDP_DECAY_LOWER_BOUND,
                 state.stream,
             );
+            profMark(state, P_GDP_SSM, 1);
             cuda.nc_gdp_gated_rmsnorm(
                 @ptrCast(state.gdp_attn_out.?),
                 @ptrCast(state.gdp_qkv_gate.? + @as(usize, config.GDP_CONV_DIM)),
@@ -504,6 +787,7 @@ fn forwardBatch(
                 config.NORM_EPS,
                 state.stream,
             );
+            profMark(state, P_GDP_NORM, 1);
             cuda.nc_linear_mxfp8_bf16(
                 @ptrCast(state.gdp_norm_out.?),
                 @ptrCast(blk.gdp.wo.data.?),
@@ -514,6 +798,7 @@ fn forwardBatch(
                 @intCast(config.GDP_OUT_DIM),
                 state.stream,
             );
+            profMark(state, P_GDP_WO, 1);
         } else {
             cuda.nc_layernorm(
                 @ptrCast(state.normed_a.?),
@@ -536,6 +821,7 @@ fn forwardBatch(
                 @intCast(config.DIM),
                 state.stream,
             );
+            profMark(state, P_SMQA_IDX, 2);
             cuda.nc_linear_bf16_bf16(
                 @ptrCast(state.normed_a.?),
                 @ptrCast(blk.smqa.idx_wk_wproj.data.?),
@@ -556,6 +842,7 @@ fn forwardBatch(
                 config.DSA_NORM_EPS,
                 state.stream,
             );
+            profMark(state, P_SMQA_IDX, 2);
             cuda.nc_linear_mxfp8_bf16(
                 @ptrCast(state.normed_a.?),
                 @ptrCast(blk.smqa.wqkv.data.?),
@@ -566,6 +853,7 @@ fn forwardBatch(
                 @intCast(config.DIM),
                 state.stream,
             );
+            profMark(state, P_SMQA_IDX, 1);
             cuda.nc_dsa_indexer_prep_cache(
                 @ptrCast(state.idx_q_raw.?),
                 @ptrCast(state.idx_k_norm.?),
@@ -583,7 +871,11 @@ fn forwardBatch(
                 @intCast(config.DSA_HEADS),
                 state.stream,
             );
-            try runDsaLongRows(state, total_rows, row_pos_host, row_slot_host, @intCast(spec.smqa_idx));
+            profMark(state, P_SMQA_IDX, 1);
+            if (long_ctx) {
+                runDsaLongRowsDevice(state, total_rows, @intCast(spec.smqa_idx), dsa_grid_blocks);
+            }
+            profMark(state, P_SMQA_IDX, 0);
             cuda.nc_sparse_mqa_write_kv(
                 @ptrCast(state.smqa_qkv.?),
                 @ptrCast(state.slot_kv_ptrs_dev.?),
@@ -595,6 +887,7 @@ fn forwardBatch(
                 @intCast(config.NUM_SMQA_LAYERS),
                 state.stream,
             );
+            profMark(state, P_SMQA_IDX, 1);
             cuda.nc_sparse_mqa_attn(
                 @ptrCast(state.smqa_qkv.?),
                 @ptrCast(state.slot_kv_ptrs_dev.?),
@@ -610,6 +903,7 @@ fn forwardBatch(
                 @intCast(config.DSA_TOPK),
                 state.stream,
             );
+            profMark(state, P_SMQA_ATTN, 1);
             cuda.nc_linear_mxfp8_bf16(
                 @ptrCast(state.smqa_attn_out.?),
                 @ptrCast(blk.smqa.wo.data.?),
@@ -620,6 +914,7 @@ fn forwardBatch(
                 @intCast(config.SMQA_Q_DIM),
                 state.stream,
             );
+            profMark(state, P_SMQA_WO, 1);
         }
 
         const has_next = bi + 1 < config.N_BLOCKS;
@@ -652,6 +947,7 @@ fn forwardBatch(
                 config.NORM_EPS,
                 state.stream,
             );
+            profMark(state, P_WIDE, 1);
         } else {
             cuda.nc_wide_write_dual_read_rmsnorm(
                 @ptrCast(state.wide_streams.?),
@@ -672,6 +968,7 @@ fn forwardBatch(
                 config.NORM_EPS,
                 state.stream,
             );
+            profMark(state, P_WIDE, 1);
             if (spec.ffn == .dense) {
                 cuda.nc_linear_mxfp8_bf16(
                     @ptrCast(state.normed_ffn.?),
@@ -700,6 +997,7 @@ fn forwardBatch(
                     @intCast(config.DENSE_HIDDEN),
                     state.stream,
                 );
+                profMark(state, P_DENSE, 3);
                 cuda.nc_wide_write_dual_read_rmsnorm(
                     @ptrCast(state.wide_streams.?),
                     @ptrCast(state.shared_out.?),
@@ -719,129 +1017,20 @@ fn forwardBatch(
                     config.NORM_EPS,
                     state.stream,
                 );
+                profMark(state, P_WIDE, 1);
             } else {
-                cuda.nc_linear_mxfp8_bf16(
-                    @ptrCast(state.normed_ffn.?),
-                    @ptrCast(blk.moe.shared_w1.data.?),
-                    @ptrCast(blk.moe.shared_w1.scale.?),
-                    @ptrCast(state.shared_inter.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_SHARED_HIDDEN),
-                    @intCast(config.DIM),
-                    state.stream,
-                );
-                cuda.nc_clamped_relu2(
-                    @ptrCast(state.shared_inter.?),
-                    @ptrCast(state.shared_inter.?),
-                    @as(i64, @intCast(total_rows)) * @as(i64, config.MOE_SHARED_HIDDEN),
-                    config.CLAMP_SCALE,
-                    state.stream,
-                );
-                cuda.nc_linear_mxfp8_bf16(
-                    @ptrCast(state.shared_inter.?),
-                    @ptrCast(blk.moe.shared_w2.data.?),
-                    @ptrCast(blk.moe.shared_w2.scale.?),
-                    @ptrCast(state.shared_out.?),
-                    @intCast(total_rows),
-                    @intCast(config.DIM),
-                    @intCast(config.MOE_SHARED_HIDDEN),
-                    state.stream,
-                );
-                cuda.nc_linear_bf16_f32(
-                    @ptrCast(state.normed_b.?),
-                    @ptrCast(blk.moe.gate_weight.data.?),
-                    @ptrCast(state.moe_router_logits.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.DIM),
-                    state.stream,
-                );
-                cuda.nc_sigmoid_bias_topk(
-                    @ptrCast(state.moe_router_logits.?),
-                    @ptrCast(blk.moe.router_biases.?),
-                    @ptrCast(state.moe_topk_ids.?),
-                    @ptrCast(state.moe_topk_weights.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_EXPERTS),
-                    @intCast(config.MOE_TOPK),
-                    config.MOE_ROUTED_SCALE,
-                    0,
-                    state.stream,
-                );
-                cuda.nc_linear_bf16_bf16(
-                    @ptrCast(state.normed_b.?),
-                    @ptrCast(blk.moe.routed_down.data.?),
-                    @ptrCast(state.moe_latent_in.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.DIM),
-                    state.stream,
-                );
-                const total_assign: u32 = total_rows * config.MOE_TOPK;
-                cuda.nc_moe_count(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_group_counts.?), @intCast(total_assign), @intCast(config.MOE_EXPERTS), state.stream);
-                cuda.nc_moe_prefix_sum(@ptrCast(state.moe_group_counts.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_cursor.?), @intCast(config.MOE_EXPERTS), state.stream);
-                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
-                cuda.nc_moe_w1_grouped(
-                    @ptrCast(state.moe_latent_in.?),
-                    @ptrCast(blk.moe.experts.w1_data.?),
-                    @ptrCast(blk.moe.experts.w1_scale.?),
-                    @ptrCast(state.moe_group_token.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(state.moe_inter.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    config.CLAMP_SCALE,
-                    @intCast(config.MOE_EXPERTS),
-                    state.stream,
-                );
-                cuda.nc_moe_w2_grouped(
-                    @ptrCast(state.moe_inter.?),
-                    @ptrCast(blk.moe.experts.w2_data.?),
-                    @ptrCast(blk.moe.experts.w2_scale.?),
-                    @ptrCast(state.moe_group_token.?),
-                    @ptrCast(state.moe_group_slot.?),
-                    @ptrCast(state.moe_group_weight.?),
-                    @ptrCast(state.moe_group_offsets.?),
-                    @ptrCast(state.moe_assign_out.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_EXPERT_HIDDEN),
-                    @intCast(config.MOE_EXPERTS),
-                    state.stream,
-                );
-                cuda.nc_moe_reduce_topk(
-                    @ptrCast(state.moe_assign_out.?),
-                    @ptrCast(state.moe_accum_f32.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_LATENT_DIM),
-                    @intCast(config.MOE_TOPK),
-                    state.stream,
-                );
-                cuda.nc_f32_to_bf16(
-                    @ptrCast(state.moe_accum_f32.?),
-                    @ptrCast(state.moe_latent_o.?),
-                    @as(i64, @intCast(total_rows)) * @as(i64, config.MOE_LATENT_DIM),
-                    state.stream,
-                );
-                cuda.nc_rmsnorm(
-                    @ptrCast(state.moe_latent_o.?),
-                    @ptrCast(blk.moe.routed_norm.?),
-                    @ptrCast(state.moe_latent_n.?),
-                    @intCast(total_rows),
-                    @intCast(config.MOE_LATENT_DIM),
-                    config.NORM_EPS,
-                    state.stream,
-                );
-                cuda.nc_linear_bf16_bf16(
-                    @ptrCast(state.moe_latent_n.?),
-                    @ptrCast(blk.moe.routed_up.data.?),
-                    @ptrCast(state.routed_out.?),
-                    @intCast(total_rows),
-                    @intCast(config.DIM),
-                    @intCast(config.MOE_LATENT_DIM),
-                    state.stream,
-                );
+                const ev_idx: usize = @intCast(blk.spec.moe_idx);
+                if (!state.prof_active) {
+                    _ = cuda.cudaEventRecord(state.moe_fork_evs[ev_idx], state.stream);
+                    _ = cuda.cudaStreamWaitEvent(state.stream2, state.moe_fork_evs[ev_idx], 0);
+                    launchSharedExpert(state, blk, total_rows, state.stream);
+                    launchRoutedMoe(state, blk, total_rows, state.stream2);
+                    _ = cuda.cudaEventRecord(state.moe_join_evs[ev_idx], state.stream2);
+                    _ = cuda.cudaStreamWaitEvent(state.stream, state.moe_join_evs[ev_idx], 0);
+                } else {
+                    launchSharedExpert(state, blk, total_rows, state.stream);
+                    launchRoutedMoe(state, blk, total_rows, state.stream);
+                }
                 cuda.nc_wide_write_dual_read_rmsnorm(
                     @ptrCast(state.wide_streams.?),
                     @ptrCast(state.shared_out.?),
@@ -866,13 +1055,27 @@ fn forwardBatch(
     }
 }
 
-fn computeArgmaxForRows(
+fn forwardBatch(
+    state: *CoreState,
+    total_rows: u32,
+    num_descs: u32,
+    descs_host: []const config.GdpSlotDesc,
+    row_slot_host: []const u32,
+    row_pos_host: []const u32,
+    tokens_host: []const u32,
+) CoreError!void {
+    try uploadStepInputs(state, total_rows, num_descs, descs_host, row_slot_host, row_pos_host, tokens_host);
+    const long_ctx = anyLongRow(row_pos_host[0..total_rows]);
+    const dsa_grid: u32 = if (state.capturing) dsaFixedGridBlocks(state) else computeDsaGrid(row_pos_host[0..total_rows]);
+    try forwardBatchCore(state, total_rows, num_descs, long_ctx, dsa_grid, false);
+}
+
+fn decodeTailCore(
     state: *CoreState,
     hidden_ptr: [*]u16,
     rows: u32,
-    out_tokens_host: [*]u32,
-    out_token_offset: u32,
-) CoreError!void {
+    out_tokens_dev: [*]u32,
+) void {
     var start: u32 = 0;
     while (start < rows) : (start += config.LOGIT_CHUNK_ROWS) {
         const cr: u32 = @min(config.LOGIT_CHUNK_ROWS, rows - start);
@@ -887,17 +1090,208 @@ fn computeArgmaxForRows(
             @intCast(config.DIM),
             state.stream,
         );
-        cuda.nc_argmax(
+        profMark(state, P_LMHEAD, 1);
+        cuda.nc_argmax_multi(
             @ptrCast(state.logits_dev.?),
-            @ptrCast(state.out_tokens_dev.?),
+            @ptrCast(out_tokens_dev + start),
+            @ptrCast(state.argmax_partial_vals_dev.?),
+            @ptrCast(state.argmax_partial_ids_dev.?),
             @intCast(cr),
             @intCast(config.VOCAB_SIZE),
+            64,
             state.stream,
         );
-        try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
-        const dst = out_tokens_host + @as(usize, out_token_offset + start);
-        try cudaCheck(cuda.cudaMemcpy(@ptrCast(dst), @ptrCast(state.out_tokens_dev.?), @as(usize, cr) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+        profMark(state, P_ARGMAX, 1);
     }
+}
+
+fn computeArgmaxForRows(
+    state: *CoreState,
+    hidden_ptr: [*]u16,
+    rows: u32,
+    out_tokens_host: [*]u32,
+    out_token_offset: u32,
+) CoreError!void {
+    decodeTailCore(state, hidden_ptr, rows, state.out_tokens_dev.?);
+    try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+    const dst = out_tokens_host + @as(usize, out_token_offset);
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(dst), @ptrCast(state.out_tokens_dev.?), @as(usize, rows) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+    profMark(state, P_HOST, 0);
+}
+
+fn makeGraphKey(mode: u32, num_slots: u32, total_rows: u32, long_ctx: bool, tail: u32) u64 {
+    return @as(u64, mode) |
+        (@as(u64, num_slots) << 2) |
+        (@as(u64, total_rows) << 10) |
+        (@as(u64, if (long_ctx) @as(u64, 1) else @as(u64, 0)) << 18) |
+        (@as(u64, tail) << 19);
+}
+
+fn findGraph(state: *const CoreState, key: u64) ?*anyopaque {
+    var i: u32 = 0;
+    while (i < state.graph_count) : (i += 1) {
+        if (state.graph_keys[i] == key) return state.graph_execs[i];
+    }
+    return null;
+}
+
+fn storeGraph(state: *CoreState, key: u64, exec: ?*anyopaque) void {
+    if (exec == null) return;
+    var i: u32 = 0;
+    while (i < state.graph_count) : (i += 1) {
+        if (state.graph_keys[i] == key) {
+            if (state.graph_execs[i]) |old| _ = cuda.cudaGraphExecDestroy(old);
+            state.graph_execs[i] = exec;
+            return;
+        }
+    }
+    if (state.graph_count >= MAX_GRAPHS) return;
+    state.graph_keys[state.graph_count] = key;
+    state.graph_execs[state.graph_count] = exec;
+    state.graph_count += 1;
+}
+
+fn captureTrunkGraph(
+    state: *CoreState,
+    num_slots: u32,
+    total_rows: u32,
+    long_ctx: bool,
+) ?*anyopaque {
+    if (cuda.cudaStreamSynchronize(state.stream) != 0) return null;
+    if (cuda.cudaStreamBeginCapture(state.stream, 1) != 0) return null;
+    state.capturing = true;
+    forwardBatchCore(state, total_rows, num_slots, long_ctx, dsaFixedGridBlocks(state), false) catch {
+        state.capturing = false;
+        var g: ?*anyopaque = null;
+        _ = cuda.cudaStreamEndCapture(state.stream, &g);
+        if (g) |gg| _ = cuda.cudaGraphDestroy(gg);
+        return null;
+    };
+    decodeTailCore(state, state.final_hidden.?, total_rows, state.out_tokens_dev.?);
+    state.capturing = false;
+    var graph: ?*anyopaque = null;
+    if (cuda.cudaStreamEndCapture(state.stream, &graph) != 0 or graph == null) return null;
+    var exec: ?*anyopaque = null;
+    if (cuda.cudaGraphInstantiateWithFlags(&exec, graph, 0) != 0 or exec == null) {
+        _ = cuda.cudaGraphDestroy(graph);
+        return null;
+    }
+    _ = cuda.cudaGraphDestroy(graph);
+    return exec;
+}
+
+fn getOrCaptureTrunkGraph(
+    state: *CoreState,
+    num_slots: u32,
+    total_rows: u32,
+    long_ctx: bool,
+) ?*anyopaque {
+    const key = makeGraphKey(0, num_slots, total_rows, long_ctx, 0);
+    if (findGraph(state, key)) |exec| return exec;
+    const exec = captureTrunkGraph(state, num_slots, total_rows, long_ctx);
+    if (exec) |e| storeGraph(state, key, e);
+    return exec;
+}
+
+fn captureVerifyGraph(
+    state: *CoreState,
+    num_slots: u32,
+    total_rows: u32,
+    long_ctx: bool,
+    dsa_grid: u32,
+) ?*anyopaque {
+    if (cuda.cudaStreamSynchronize(state.stream) != 0) return null;
+    if (cuda.cudaStreamBeginCapture(state.stream, 1) != 0) return null;
+    state.capturing = true;
+    forwardBatchCore(state, total_rows, num_slots, long_ctx, dsa_grid, true) catch {
+        state.capturing = false;
+        var g: ?*anyopaque = null;
+        _ = cuda.cudaStreamEndCapture(state.stream, &g);
+        if (g) |gg| _ = cuda.cudaGraphDestroy(gg);
+        return null;
+    };
+    decodeTailCore(state, state.final_hidden.?, total_rows, state.verify_target_dev.?);
+    state.capturing = false;
+    var graph: ?*anyopaque = null;
+    if (cuda.cudaStreamEndCapture(state.stream, &graph) != 0 or graph == null) return null;
+    var exec: ?*anyopaque = null;
+    if (cuda.cudaGraphInstantiateWithFlags(&exec, graph, 0) != 0 or exec == null) {
+        _ = cuda.cudaGraphDestroy(graph);
+        return null;
+    }
+    _ = cuda.cudaGraphDestroy(graph);
+    return exec;
+}
+
+fn getOrCaptureVerifyGraph(
+    state: *CoreState,
+    num_slots: u32,
+    total_rows: u32,
+    long_ctx: bool,
+    dsa_grid: u32,
+) ?*anyopaque {
+    const key = makeGraphKey(1, num_slots, total_rows, long_ctx, dsa_grid);
+    if (findGraph(state, key)) |exec| return exec;
+    const exec = captureVerifyGraph(state, num_slots, total_rows, long_ctx, dsa_grid);
+    if (exec) |e| storeGraph(state, key, e);
+    return exec;
+}
+
+fn captureDraftGraph(
+    state: *CoreState,
+    n: u32,
+    K: u32,
+    long_ctx: bool,
+    dsa_grid: u32,
+) ?*anyopaque {
+    if (cuda.cudaStreamSynchronize(state.stream) != 0) return null;
+    if (cuda.cudaStreamBeginCapture(state.stream, 1) != 0) return null;
+    state.capturing = true;
+    var d: u32 = 0;
+    while (d < K) : (d += 1) {
+        cuda.nc_mtp_build_draft_rows(@ptrCast(state.mtp_anchor_dev.?), @ptrCast(state.draft_tokens_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_pos_dev.?), @ptrCast(state.d_tokens_dev.?), @ptrCast(state.row_slot_dev.?), @ptrCast(state.row_pos_dev.?), @intCast(n), @intCast(d), state.stream);
+        if (d == 0) {
+            cuda.nc_gather_slot_hidden(@ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_hidden_cur.?), @intCast(n), @intCast(config.DIM), state.stream);
+        }
+        mtpLayerForward(state, n, long_ctx, dsa_grid, d) catch {
+            state.capturing = false;
+            var g: ?*anyopaque = null;
+            _ = cuda.cudaStreamEndCapture(state.stream, &g);
+            if (g) |gg| _ = cuda.cudaGraphDestroy(gg);
+            return null;
+        };
+        mtpDraftHead(state, n, d) catch {
+            state.capturing = false;
+            var g: ?*anyopaque = null;
+            _ = cuda.cudaStreamEndCapture(state.stream, &g);
+            if (g) |gg| _ = cuda.cudaGraphDestroy(gg);
+            return null;
+        };
+    }
+    state.capturing = false;
+    var graph: ?*anyopaque = null;
+    if (cuda.cudaStreamEndCapture(state.stream, &graph) != 0 or graph == null) return null;
+    var exec: ?*anyopaque = null;
+    if (cuda.cudaGraphInstantiateWithFlags(&exec, graph, 0) != 0 or exec == null) {
+        _ = cuda.cudaGraphDestroy(graph);
+        return null;
+    }
+    _ = cuda.cudaGraphDestroy(graph);
+    return exec;
+}
+
+fn getOrCaptureDraftGraph(
+    state: *CoreState,
+    n: u32,
+    K: u32,
+    long_ctx: bool,
+    dsa_grid: u32,
+) ?*anyopaque {
+    const key = makeGraphKey(2, n, K, long_ctx, dsa_grid);
+    if (findGraph(state, key)) |exec| return exec;
+    const exec = captureDraftGraph(state, n, K, long_ctx, dsa_grid);
+    if (exec) |e| storeGraph(state, key, e);
+    return exec;
 }
 
 fn computeTopkForRows(
@@ -924,6 +1318,7 @@ fn computeTopkForRows(
             @intCast(config.DIM),
             state.stream,
         );
+        profMark(state, P_LMHEAD, 1);
         cuda.nc_topk_lse(
             @ptrCast(state.logits_dev.?),
             @ptrCast(state.out_top_ids_dev.?),
@@ -934,6 +1329,7 @@ fn computeTopkForRows(
             @intCast(top_k),
             state.stream,
         );
+        profMark(state, P_ARGMAX, 1);
         try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
         const row0 = out_row_offset + start;
         const ids_dst = out_ids_host + @as(usize, row0) * top_k;
@@ -942,6 +1338,7 @@ fn computeTopkForRows(
         try cudaCheck(cuda.cudaMemcpy(@ptrCast(ids_dst), @ptrCast(state.out_top_ids_dev.?), @as(usize, cr) * top_k * 4, cuda.MEMCPY_DEVICE_TO_HOST));
         try cudaCheck(cuda.cudaMemcpy(@ptrCast(logits_dst), @ptrCast(state.out_top_logits_dev.?), @as(usize, cr) * top_k * 4, cuda.MEMCPY_DEVICE_TO_HOST));
         try cudaCheck(cuda.cudaMemcpy(@ptrCast(lse_dst), @ptrCast(state.out_lse_dev.?), @as(usize, cr) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+        profMark(state, P_HOST, 0);
     }
 }
 
@@ -1125,8 +1522,102 @@ fn coreCreate(params: ?*const abi.SfCoreCreateParams, out_core: ?*?*abi.SfCore) 
         return failThread(abi.SF_ERR_BACKEND, "cudaStreamCreate failed");
     }
     state.stream = stream;
+    var stream2: cuda.Stream = null;
+    if (cuda.cudaStreamCreate(&stream2) != 0 or stream2 == null) {
+        _ = cuda.cudaStreamDestroy(stream);
+        state.allocs.deinit();
+        state.scratch_allocs.deinit();
+        allocator.destroy(state);
+        return failThread(abi.SF_ERR_BACKEND, "cudaStreamCreate(stream2) failed");
+    }
+    state.stream2 = stream2;
+    var ei: u32 = 0;
+    while (ei < 40) : (ei += 1) {
+        var fe: ?*anyopaque = null;
+        if (cuda.cudaEventCreate(&fe) != 0 or fe == null) {
+            var ci: u32 = 0;
+            while (ci < ei) : (ci += 1) {
+                if (state.moe_fork_evs[ci]) |ev| _ = cuda.cudaEventDestroy(ev);
+                if (state.moe_join_evs[ci]) |ev| _ = cuda.cudaEventDestroy(ev);
+            }
+            _ = cuda.cudaStreamDestroy(stream2);
+            _ = cuda.cudaStreamDestroy(stream);
+            state.allocs.deinit();
+            state.scratch_allocs.deinit();
+            allocator.destroy(state);
+            return failThread(abi.SF_ERR_BACKEND, "cudaEventCreate failed");
+        }
+        state.moe_fork_evs[ei] = fe;
+        var je: ?*anyopaque = null;
+        if (cuda.cudaEventCreate(&je) != 0 or je == null) {
+            var ci: u32 = 0;
+            while (ci <= ei) : (ci += 1) {
+                if (state.moe_fork_evs[ci]) |ev| _ = cuda.cudaEventDestroy(ev);
+                if (state.moe_join_evs[ci]) |ev| _ = cuda.cudaEventDestroy(ev);
+            }
+            _ = cuda.cudaStreamDestroy(stream2);
+            _ = cuda.cudaStreamDestroy(stream);
+            state.allocs.deinit();
+            state.scratch_allocs.deinit();
+            allocator.destroy(state);
+            return failThread(abi.SF_ERR_BACKEND, "cudaEventCreate failed");
+        }
+        state.moe_join_evs[ei] = je;
+    }
     out.* = @ptrCast(state);
     return abi.SF_OK;
+}
+
+fn readFdToDevice(fd: c_int, offset: i64, dst: [*]u8, bytes: usize, host_buf: []u8) bool {
+    var done: usize = 0;
+    while (done < bytes) {
+        const n = @min(bytes - done, host_buf.len);
+        const got = libc.pread(fd, host_buf.ptr, n, offset + @as(i64, @intCast(done)));
+        if (got != @as(isize, @intCast(n))) return false;
+        if (cuda.cudaMemcpy(@ptrCast(dst + done), @ptrCast(host_buf.ptr), n, cuda.MEMCPY_HOST_TO_DEVICE) != 0) return false;
+        done += n;
+    }
+    return true;
+}
+
+fn loadPcaSidecar(state: *CoreState, model_dir: []const u8) void {
+    var path_buf: [1024]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/sf_pca256.bin", .{model_dir}, 0) catch return;
+    const fd = libc.open(path.ptr, 0, 0);
+    if (fd < 0) return;
+    defer _ = libc.close(fd);
+    var header: [20]u8 = undefined;
+    if (libc.pread(fd, &header, 20, 0) != 20) return;
+    if (!std.mem.eql(u8, header[0..8], "SFPCA256")) return;
+    const dim = std.mem.readInt(u32, header[8..12], .little);
+    const rank = std.mem.readInt(u32, header[12..16], .little);
+    const vocab = std.mem.readInt(u32, header[16..20], .little);
+    if (dim != config.DIM or rank != config.PCA_RANK or vocab != config.VOCAB_SIZE) return;
+    const v_bytes: usize = @as(usize, rank) * dim * 2;
+    const u_bytes: usize = @as(usize, vocab) * rank;
+    const s_bytes: usize = @as(usize, vocab) * 4;
+    var raw: ?*anyopaque = null;
+    if (cuda.cudaMalloc(&raw, v_bytes) != 0 or raw == null) return;
+    state.allocs.append(raw) catch return;
+    state.pca_vr = @ptrCast(@alignCast(raw.?));
+    raw = null;
+    if (cuda.cudaMalloc(&raw, u_bytes) != 0 or raw == null) return;
+    state.allocs.append(raw) catch return;
+    state.pca_u_fp8 = @ptrCast(raw.?);
+    raw = null;
+    if (cuda.cudaMalloc(&raw, s_bytes) != 0 or raw == null) return;
+    state.allocs.append(raw) catch return;
+    state.pca_u_scale = @ptrCast(@alignCast(raw.?));
+    const allocator = state.allocator;
+    const host_buf = allocator.alloc(u8, 8 * 1024 * 1024) catch return;
+    defer allocator.free(host_buf);
+    var off: i64 = 20;
+    if (!readFdToDevice(fd, off, @ptrCast(state.pca_vr.?), v_bytes, host_buf)) return;
+    off += @intCast(v_bytes);
+    if (!readFdToDevice(fd, off, @ptrCast(state.pca_u_fp8.?), u_bytes, host_buf)) return;
+    off += @intCast(u_bytes);
+    if (!readFdToDevice(fd, off, @ptrCast(state.pca_u_scale.?), s_bytes, host_buf)) return;
+    state.pca_enabled = true;
 }
 
 fn coreLoadWeights(core: ?*abi.SfCore, params: ?*const abi.SfWeightLoadParams) callconv(.c) abi.SfStatus {
@@ -1160,6 +1651,7 @@ fn coreLoadWeights(core: ?*abi.SfCore, params: ?*const abi.SfWeightLoadParams) c
             error.Invalid => failCore(state, abi.SF_ERR_INTERNAL, "invalid scratch allocation"),
         };
     };
+    loadPcaSidecar(state, model_dir);
     if (cuda.cudaStreamSynchronize(state.stream) != 0) return failCore(state, abi.SF_ERR_BACKEND, "CUDA stream sync failed after load");
     return abi.SF_OK;
 }
@@ -1183,7 +1675,7 @@ fn coreDescribe(core: ?*const abi.SfCore, out_desc: ?*abi.SfModelDesc) callconv(
     desc.max_draft_width = MAX_DRAFT_WIDTH;
     desc.vision_placement = abi.SF_VISION_NONE;
     desc.state_flags = abi.SF_STATE_RECURRENT_SSM | abi.SF_STATE_RECURRENT_REPLAY | abi.SF_STATE_CONV_RING;
-    desc.core_cap_flags = abi.SF_CORE_CAP_DETERMINISTIC | abi.SF_CORE_CAP_LOGITS_TOPK | abi.SF_CORE_CAP_BATCHED_PREFILL;
+    desc.core_cap_flags = abi.SF_CORE_CAP_DETERMINISTIC | abi.SF_CORE_CAP_LOGITS_TOPK | abi.SF_CORE_CAP_BATCHED_PREFILL | abi.SF_CORE_CAP_IN_MODEL_MTP;
     desc.weights_bytes = computeWeightsBytes();
     desc.kv_pool_bytes = @as(u64, state.max_slots) * config.NUM_SMQA_LAYERS * state.max_seq_len * (config.KV_ROW_BYTES + config.IDX_ROW_BYTES);
     desc.recurrent_pool_bytes = @as(u64, state.max_slots) * (@as(u64, config.N_GDP) * config.GDP_CONV_DIM * 3 * 2 + @as(u64, config.N_GDP) * config.GDP_HEADS * 64 * 128 * 4);
@@ -1192,7 +1684,7 @@ fn coreDescribe(core: ?*const abi.SfCore, out_desc: ?*abi.SfModelDesc) callconv(
     return abi.SF_OK;
 }
 
-const CAPABILITIES_JSON = "{\"backend\":\"cuda\",\"lang\":\"zig\",\"model_id\":\"nemochonk-nano-95b-a7b-subframe\",\"execution_kind\":\"causal_lm\",\"weight_format\":\"mixed_mxfp8_mxfp4\",\"mtp\":false,\"vision\":false}";
+const CAPABILITIES_JSON = "{\"backend\":\"cuda\",\"lang\":\"zig\",\"model_id\":\"nemochonk-nano-95b-a7b-subframe\",\"execution_kind\":\"causal_lm\",\"weight_format\":\"mixed_mxfp8_mxfp4\",\"mtp\":true,\"vision\":false}";
 
 fn coreCapabilitiesJson(core: ?*const abi.SfCore, buf: ?[*]u8, buf_cap: usize, out_len: ?*usize) callconv(.c) abi.SfStatus {
     _ = asConstState(core) orelse return failThread(abi.SF_ERR_INVALID_ARG, "core_capabilities_json NULL core");
@@ -1214,8 +1706,28 @@ fn coreDestroy(core: ?*abi.SfCore) callconv(.c) void {
             state.slots[i].active = false;
         }
     }
+    var gi: u32 = 0;
+    while (gi < state.graph_count) : (gi += 1) {
+        if (state.graph_execs[gi]) |e| _ = cuda.cudaGraphExecDestroy(e);
+        state.graph_execs[gi] = null;
+    }
+    state.graph_count = 0;
+    if (state.prof_events) |evs| {
+        var pi: u32 = 0;
+        while (pi < PROF_CAP) : (pi += 1) {
+            if (evs[pi]) |ev| _ = cuda.cudaEventDestroy(ev);
+        }
+        state.allocator.free(evs[0..PROF_CAP]);
+        state.prof_events = null;
+    }
     freeList(&state.scratch_allocs);
     freeList(&state.allocs);
+    var ei: u32 = 0;
+    while (ei < 40) : (ei += 1) {
+        if (state.moe_fork_evs[ei]) |ev| _ = cuda.cudaEventDestroy(ev);
+        if (state.moe_join_evs[ei]) |ev| _ = cuda.cudaEventDestroy(ev);
+    }
+    if (state.stream2 != null) _ = cuda.cudaStreamDestroy(state.stream2);
     if (state.stream != null) _ = cuda.cudaStreamDestroy(state.stream);
     state.scratch_allocs.deinit();
     state.allocs.deinit();
@@ -1407,6 +1919,38 @@ fn slotStats(core: ?*const abi.SfCore, out_stats: ?*abi.SfSlotStats) callconv(.c
     return abi.SF_OK;
 }
 
+fn prefillMtpCache(state: *CoreState, slot_id: u32, slot: *Slot, chunk_pos: u32, chunk_rows: u32, tok_slice: []const u32) CoreError!void {
+    try uploadSlotPtrs(state);
+    if (chunk_pos > 0) {
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.d_tokens_dev.?), @ptrCast(tok_slice.ptr), 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        var rs: [1]u32 = .{slot_id};
+        var rp: [1]u32 = .{chunk_pos - 1};
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_slot_dev.?), @ptrCast(&rs), 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_pos_dev.?), @ptrCast(&rp), 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(state.mtp_hidden_cur.?), @ptrCast(slot.mtp_hidden.?), @as(usize, config.DIM) * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+        const max_valid = chunk_pos;
+        try mtpCacheOnlyForward(state, 1, max_valid > config.DSA_TOPK, dsaGridForMax(max_valid));
+    }
+    if (chunk_rows >= 2) {
+        const nrows = chunk_rows - 1;
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.d_tokens_dev.?), @ptrCast(tok_slice.ptr + 1), @as(usize, nrows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        var rs_buf: [MAX_CHUNK_ROWS]u32 = undefined;
+        var rp_buf: [MAX_CHUNK_ROWS]u32 = undefined;
+        var r: u32 = 0;
+        while (r < nrows) : (r += 1) {
+            rs_buf[r] = slot_id;
+            rp_buf[r] = chunk_pos + r;
+        }
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_slot_dev.?), @ptrCast(&rs_buf), @as(usize, nrows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_pos_dev.?), @ptrCast(&rp_buf), @as(usize, nrows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(state.mtp_hidden_cur.?), @ptrCast(state.final_hidden.?), @as(usize, nrows) * config.DIM * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+        const max_valid = chunk_pos + nrows;
+        try mtpCacheOnlyForward(state, nrows, max_valid > config.DSA_TOPK, dsaGridForMax(max_valid));
+    }
+    const src = state.final_hidden.? + @as(usize, chunk_rows - 1) * config.DIM;
+    try cudaCheck(cuda.cudaMemcpyAsync(@ptrCast(slot.mtp_hidden.?), @ptrCast(src), @as(usize, config.DIM) * 2, cuda.MEMCPY_DEVICE_TO_DEVICE, state.stream));
+}
+
 fn stepPrefill(
     state: *CoreState,
     in: *const abi.SfStepInput,
@@ -1452,6 +1996,7 @@ fn stepPrefill(
             try forwardBatch(state, chunk_rows, 1, descs[0..1], row_slot_host[0..chunk_rows], row_pos_host[0..chunk_rows], tok_slice);
             slot.seq_len = chunk_pos + chunk_rows;
             last_chunk_rows = chunk_rows;
+            try prefillMtpCache(state, id, slot, chunk_pos, chunk_rows, tok_slice);
             if (!no_logits and want_topk and all_rows) {
                 try computeTopkForRows(state, state.final_hidden.?, chunk_rows, top_k, out_ids_host, out_logits_host, out_lse_host, row_offset_base + chunk_start);
             }
@@ -1473,23 +2018,100 @@ fn stepPrefill(
     }
 }
 
-fn stepDecode(
+
+fn mtpLayerForward(state: *CoreState, n_rows: u32, long_ctx: bool, dsa_grid: u32, depth: u32) CoreError!void {
+    const mtp = &state.weights.mtp;
+    cuda.nc_embed_wide_init(@ptrCast(state.d_tokens_dev.?), @ptrCast(state.weights.tok_embeddings.?), @ptrCast(state.mtp_embed.?), @intCast(n_rows), @intCast(config.DIM), 1, state.stream);
+    cuda.nc_mtp_concat_norms(@ptrCast(state.mtp_embed.?), @ptrCast(state.mtp_hidden_cur.?), @ptrCast(mtp.mtp_norm_e.?), @ptrCast(mtp.mtp_norm_h.?), @ptrCast(state.mtp_concat.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.mtp_concat.?), @ptrCast(mtp.mtp_linear.data.?), @ptrCast(mtp.mtp_linear.scale.?), @ptrCast(state.mtp_res.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.MTP_LINEAR_K), state.stream);
+    cuda.nc_rmsnorm(@ptrCast(state.mtp_res.?), @ptrCast(mtp.attn_norm.?), @ptrCast(state.normed_a.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    cuda.nc_rmsnorm(@ptrCast(state.mtp_res.?), @ptrCast(mtp.shortcut_norm.?), @ptrCast(state.normed_b.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    cuda.nc_layernorm(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.idx_q_norm_w.?), @ptrCast(mtp.smqa.idx_q_norm_b.?), @ptrCast(state.idx_q_norm.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.DIM), config.DSA_NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.idx_q_norm.?), @ptrCast(mtp.smqa.idx_wq_b.data.?), @ptrCast(mtp.smqa.idx_wq_b.scale.?), @ptrCast(state.idx_q_raw.?), @intCast(n_rows), @intCast(config.DSA_Q_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.idx_wk_wproj.data.?), @ptrCast(state.idx_kw_raw.?), @intCast(n_rows), @intCast(config.DSA_KW_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_layernorm(@ptrCast(state.idx_kw_raw.?), @ptrCast(mtp.smqa.idx_k_norm_w.?), @ptrCast(mtp.smqa.idx_k_norm_b.?), @ptrCast(state.idx_k_norm.?), @intCast(n_rows), @intCast(config.DSA_HEAD_DIM), @intCast(config.DSA_KW_DIM), config.DSA_NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.wqkv.data.?), @ptrCast(mtp.smqa.wqkv.scale.?), @ptrCast(state.smqa_qkv.?), @intCast(n_rows), @intCast(config.SMQA_QKV_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_dsa_indexer_prep_cache(@ptrCast(state.idx_q_raw.?), @ptrCast(state.idx_k_norm.?), @ptrCast(state.idx_kw_raw.? + @as(usize, config.DSA_HEAD_DIM)), @intCast(config.DSA_KW_DIM), @ptrCast(state.idx_q_fp8.?), @ptrCast(state.idx_weights.?), @ptrCast(state.slot_idx_ptrs_dev.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.row_slot_dev.?), @intCast(n_rows), @intCast(state.max_seq_len), @intCast(config.MTP_LAYER_IDX), @intCast(config.NUM_SMQA_LAYERS), @intCast(config.DSA_HEADS), state.stream);
+    if (long_ctx) runDsaLongRowsDevice(state, n_rows, config.MTP_LAYER_IDX, dsa_grid);
+    cuda.nc_sparse_mqa_write_kv(@ptrCast(state.smqa_qkv.?), @ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.row_slot_dev.?), @intCast(n_rows), @intCast(state.max_seq_len), @intCast(config.MTP_LAYER_IDX), @intCast(config.NUM_SMQA_LAYERS), state.stream);
+    cuda.nc_sparse_mqa_attn(@ptrCast(state.smqa_qkv.?), @ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(state.idx_topk.?), @ptrCast(state.smqa_attn_out.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.row_slot_dev.?), @intCast(n_rows), @intCast(state.max_seq_len), @intCast(config.MTP_LAYER_IDX), @intCast(config.NUM_SMQA_LAYERS), @intCast(config.SMQA_HEADS), @intCast(config.DSA_TOPK), state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.smqa_attn_out.?), @ptrCast(mtp.smqa.wo.data.?), @ptrCast(mtp.smqa.wo.scale.?), @ptrCast(state.mixer_out.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.SMQA_Q_DIM), state.stream);
+
+    cuda.nc_add_rmsnorm(@ptrCast(state.mixer_out.?), @ptrCast(state.mtp_res.?), @ptrCast(mtp.ffn_norm.?), @ptrCast(state.normed_ffn.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    const ev_idx: usize = 28 + @as(usize, @intCast(depth));
+    if (!state.prof_active) {
+        _ = cuda.cudaEventRecord(state.moe_fork_evs[ev_idx], state.stream);
+        _ = cuda.cudaStreamWaitEvent(state.stream2, state.moe_fork_evs[ev_idx], 0);
+    }
+    const shared_stream: cuda.Stream = state.stream;
+    const routed_stream: cuda.Stream = if (!state.prof_active) state.stream2 else state.stream;
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.normed_ffn.?), @ptrCast(mtp.moe.shared_w1.data.?), @ptrCast(mtp.moe.shared_w1.scale.?), @ptrCast(state.shared_inter.?), @intCast(n_rows), @intCast(config.MOE_SHARED_HIDDEN), @intCast(config.DIM), shared_stream);
+    cuda.nc_clamped_relu2(@ptrCast(state.shared_inter.?), @ptrCast(state.shared_inter.?), @as(i64, @intCast(n_rows)) * @as(i64, config.MOE_SHARED_HIDDEN), config.CLAMP_SCALE, shared_stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.shared_inter.?), @ptrCast(mtp.moe.shared_w2.data.?), @ptrCast(mtp.moe.shared_w2.scale.?), @ptrCast(state.shared_out.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.MOE_SHARED_HIDDEN), shared_stream);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.normed_b.?), @ptrCast(mtp.moe.routed_down.data.?), @ptrCast(state.moe_latent_in.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.DIM), routed_stream);
+    cuda.nc_linear_bf16_f32(@ptrCast(state.normed_b.?), @ptrCast(mtp.moe.gate_weight.data.?), @ptrCast(state.moe_router_logits.?), @intCast(n_rows), @intCast(config.MOE_EXPERTS), @intCast(config.DIM), routed_stream);
+    cuda.nc_sigmoid_bias_topk(@ptrCast(state.moe_router_logits.?), @ptrCast(mtp.moe.router_biases.?), @ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @intCast(n_rows), @intCast(config.MOE_EXPERTS), @intCast(config.MOE_TOPK), config.MOE_ROUTED_SCALE, 0, routed_stream);
+    const total_assign: u32 = n_rows * config.MOE_TOPK;
+    const max_active: u32 = @min(config.MOE_EXPERTS, total_assign);
+    cuda.nc_moe_dispatch_fused(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_active_experts.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
+    cuda.nc_moe_w1_grouped(@ptrCast(state.moe_latent_in.?), @ptrCast(mtp.moe.experts.w1_data.?), @ptrCast(mtp.moe.experts.w1_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_inter.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), config.CLAMP_SCALE, @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
+    cuda.nc_moe_w2_grouped(@ptrCast(state.moe_inter.?), @ptrCast(mtp.moe.experts.w2_data.?), @ptrCast(mtp.moe.experts.w2_scale.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_active_experts.?), @ptrCast(state.moe_assign_out.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_EXPERT_HIDDEN), @intCast(config.MOE_EXPERTS), @intCast(max_active), routed_stream);
+    cuda.nc_moe_reduce_topk(@ptrCast(state.moe_assign_out.?), @ptrCast(state.moe_accum_f32.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), @intCast(config.MOE_TOPK), routed_stream);
+    cuda.nc_f32_to_bf16(@ptrCast(state.moe_accum_f32.?), @ptrCast(state.moe_latent_o.?), @as(i64, @intCast(n_rows)) * @as(i64, config.MOE_LATENT_DIM), routed_stream);
+    cuda.nc_rmsnorm(@ptrCast(state.moe_latent_o.?), @ptrCast(mtp.moe.routed_norm.?), @ptrCast(state.moe_latent_n.?), @intCast(n_rows), @intCast(config.MOE_LATENT_DIM), config.NORM_EPS, routed_stream);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.moe_latent_n.?), @ptrCast(mtp.moe.routed_up.data.?), @ptrCast(state.routed_out.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.MOE_LATENT_DIM), routed_stream);
+    if (!state.prof_active) {
+        _ = cuda.cudaEventRecord(state.moe_join_evs[ev_idx], state.stream2);
+        _ = cuda.cudaStreamWaitEvent(state.stream, state.moe_join_evs[ev_idx], 0);
+    }
+
+    cuda.nc_add2_rmsnorm(@ptrCast(state.routed_out.?), @ptrCast(state.shared_out.?), @ptrCast(state.mtp_res.?), @ptrCast(mtp.mtp_norm.?), @ptrCast(state.mtp_hidden_cur.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    profMark(state, P_MTP_DRAFT, 1);
+}
+
+fn mtpCacheOnlyForward(state: *CoreState, n_rows: u32, long_ctx: bool, dsa_grid: u32) CoreError!void {
+    const mtp = &state.weights.mtp;
+    cuda.nc_embed_wide_init(@ptrCast(state.d_tokens_dev.?), @ptrCast(state.weights.tok_embeddings.?), @ptrCast(state.mtp_embed.?), @intCast(n_rows), @intCast(config.DIM), 1, state.stream);
+    cuda.nc_mtp_concat_norms(@ptrCast(state.mtp_embed.?), @ptrCast(state.mtp_hidden_cur.?), @ptrCast(mtp.mtp_norm_e.?), @ptrCast(mtp.mtp_norm_h.?), @ptrCast(state.mtp_concat.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.mtp_concat.?), @ptrCast(mtp.mtp_linear.data.?), @ptrCast(mtp.mtp_linear.scale.?), @ptrCast(state.mtp_res.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.MTP_LINEAR_K), state.stream);
+    cuda.nc_rmsnorm(@ptrCast(state.mtp_res.?), @ptrCast(mtp.attn_norm.?), @ptrCast(state.normed_a.?), @intCast(n_rows), @intCast(config.DIM), config.NORM_EPS, state.stream);
+    cuda.nc_layernorm(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.idx_q_norm_w.?), @ptrCast(mtp.smqa.idx_q_norm_b.?), @ptrCast(state.idx_q_norm.?), @intCast(n_rows), @intCast(config.DIM), @intCast(config.DIM), config.DSA_NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.idx_q_norm.?), @ptrCast(mtp.smqa.idx_wq_b.data.?), @ptrCast(mtp.smqa.idx_wq_b.scale.?), @ptrCast(state.idx_q_raw.?), @intCast(n_rows), @intCast(config.DSA_Q_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_linear_bf16_bf16(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.idx_wk_wproj.data.?), @ptrCast(state.idx_kw_raw.?), @intCast(n_rows), @intCast(config.DSA_KW_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_layernorm(@ptrCast(state.idx_kw_raw.?), @ptrCast(mtp.smqa.idx_k_norm_w.?), @ptrCast(mtp.smqa.idx_k_norm_b.?), @ptrCast(state.idx_k_norm.?), @intCast(n_rows), @intCast(config.DSA_HEAD_DIM), @intCast(config.DSA_KW_DIM), config.DSA_NORM_EPS, state.stream);
+    cuda.nc_linear_mxfp8_bf16(@ptrCast(state.normed_a.?), @ptrCast(mtp.smqa.wqkv.data.?), @ptrCast(mtp.smqa.wqkv.scale.?), @ptrCast(state.smqa_qkv.?), @intCast(n_rows), @intCast(config.SMQA_QKV_DIM), @intCast(config.DIM), state.stream);
+    cuda.nc_dsa_indexer_prep_cache(@ptrCast(state.idx_q_raw.?), @ptrCast(state.idx_k_norm.?), @ptrCast(state.idx_kw_raw.? + @as(usize, config.DSA_HEAD_DIM)), @intCast(config.DSA_KW_DIM), @ptrCast(state.idx_q_fp8.?), @ptrCast(state.idx_weights.?), @ptrCast(state.slot_idx_ptrs_dev.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.row_slot_dev.?), @intCast(n_rows), @intCast(state.max_seq_len), @intCast(config.MTP_LAYER_IDX), @intCast(config.NUM_SMQA_LAYERS), @intCast(config.DSA_HEADS), state.stream);
+    if (long_ctx) runDsaLongRowsDevice(state, n_rows, config.MTP_LAYER_IDX, dsa_grid);
+    cuda.nc_sparse_mqa_write_kv(@ptrCast(state.smqa_qkv.?), @ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.row_slot_dev.?), @intCast(n_rows), @intCast(state.max_seq_len), @intCast(config.MTP_LAYER_IDX), @intCast(config.NUM_SMQA_LAYERS), state.stream);
+}
+
+fn mtpDraftHead(state: *CoreState, n_rows: u32, depth: u32) CoreError!void {
+    const out_tok = state.draft_tokens_dev.? + @as(usize, depth) * n_rows;
+    if (state.pca_enabled) {
+        cuda.nc_linear_bf16_f32(@ptrCast(state.mtp_hidden_cur.?), @ptrCast(state.pca_vr.?), @ptrCast(state.pca_h_proj.?), @intCast(n_rows), @intCast(config.PCA_RANK), @intCast(config.DIM), state.stream);
+        cuda.nc_pca_scores(@ptrCast(state.pca_h_proj.?), @ptrCast(state.pca_u_fp8.?), @ptrCast(state.pca_u_scale.?), @ptrCast(state.pca_approx.?), @intCast(n_rows), @intCast(config.VOCAB_SIZE), @intCast(config.PCA_RANK), state.stream);
+        cuda.nc_pca_select_topk(@ptrCast(state.pca_approx.?), @ptrCast(state.pca_short_ids.?), @intCast(n_rows), @intCast(config.VOCAB_SIZE), @intCast(config.PCA_SHORTLIST), @ptrCast(state.pca_sort_in_vals_dev.?), @ptrCast(state.pca_sort_keys_dev.?), @ptrCast(state.pca_sort_vals_dev.?), @ptrCast(state.pca_topk_temp_dev.?), 4 * 1024 * 1024, state.stream);
+        cuda.nc_lm_head_shortlist(@ptrCast(state.mtp_hidden_cur.?), @ptrCast(state.weights.lm_head.data.?), @ptrCast(state.weights.lm_head.scale.?), @ptrCast(state.pca_short_ids.?), @ptrCast(state.pca_short_logits.?), @intCast(n_rows), @intCast(config.PCA_SHORTLIST), @intCast(config.DIM), state.stream);
+        cuda.nc_shortlist_argmax(@ptrCast(state.pca_short_ids.?), @ptrCast(state.pca_short_logits.?), @ptrCast(out_tok), @intCast(n_rows), @intCast(config.PCA_SHORTLIST), state.stream);
+    } else {
+        cuda.nc_linear_mxfp8_f32(@ptrCast(state.mtp_hidden_cur.?), @ptrCast(state.weights.lm_head.data.?), @ptrCast(state.weights.lm_head.scale.?), @ptrCast(state.logits_dev.?), @intCast(n_rows), @intCast(config.VOCAB_SIZE), @intCast(config.DIM), state.stream);
+        cuda.nc_argmax(@ptrCast(state.logits_dev.?), @ptrCast(out_tok), @intCast(n_rows), @intCast(config.VOCAB_SIZE), state.stream);
+    }
+    profMark(state, P_MTP_HEAD, 1);
+}
+
+fn runPlainDecode(
     state: *CoreState,
-    in: *const abi.SfStepInput,
-    out: *abi.SfStepOutput,
+    num_slots: u32,
+    slot_ids: [*]const u32,
+    pos_offsets: [*]const u32,
+    token_ids: [*]const u32,
+    out_tokens_host: [*]u32,
     flags: u32,
     top_k: u32,
 ) CoreError!void {
-    const num_slots = in.num_slots;
-    const slot_ids: [*]const u32 = @ptrCast(in.slot_ids);
-    const pos_offsets: [*]const u32 = @ptrCast(in.pos_offsets);
-    const token_ids: [*]const u32 = @ptrCast(in.token_ids);
-    const want_topk = (flags & abi.SF_STEP_FLAG_RETURN_TOPK) != 0;
-    const out_tokens_host: [*]u32 = @ptrCast(out.out_tokens);
-    const out_ids_host: [*]u32 = if (want_topk) @ptrCast(out.out_top_ids) else undefined;
-    const out_logits_host: [*]f32 = if (want_topk) @ptrCast(out.out_top_logits) else undefined;
-    const out_lse_host: [*]f32 = if (want_topk) @ptrCast(out.out_row_lse) else undefined;
-
+    _ = flags;
+    _ = top_k;
     var descs: [MAX_SLOTS]config.GdpSlotDesc = undefined;
     var row_slot_host: [MAX_SLOTS]u32 = undefined;
     var row_pos_host: [MAX_SLOTS]u32 = undefined;
@@ -1502,20 +2124,206 @@ fn stepDecode(
         row_slot_host[i] = id;
         row_pos_host[i] = pos;
     }
-    try forwardBatch(state, num_slots, num_slots, descs[0..num_slots], row_slot_host[0..num_slots], row_pos_host[0..num_slots], token_ids[0..num_slots]);
+    try uploadStepInputs(state, num_slots, num_slots, descs[0..num_slots], row_slot_host[0..num_slots], row_pos_host[0..num_slots], token_ids[0..num_slots]);
+    const long_ctx = anyLongRow(row_pos_host[0..num_slots]);
+    var launched = false;
+    if (!state.prof_active) {
+        if (getOrCaptureTrunkGraph(state, num_slots, num_slots, long_ctx)) |exec| {
+            if (cuda.cudaGraphLaunch(exec, state.stream) == 0) {
+                state.last_graphs_replayed = 1;
+                launched = true;
+            }
+        }
+    }
+    if (launched) {
+        try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(out_tokens_host), @ptrCast(state.out_tokens_dev.?), @as(usize, num_slots) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+    } else {
+        try forwardBatchCore(state, num_slots, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..num_slots]), false);
+        try computeArgmaxForRows(state, state.final_hidden.?, num_slots, out_tokens_host, 0);
+    }
     i = 0;
     while (i < num_slots) : (i += 1) {
         state.slots[slot_ids[i]].seq_len += 1;
     }
-    if (want_topk) {
-        try computeTopkForRows(state, state.final_hidden.?, num_slots, top_k, out_ids_host, out_logits_host, out_lse_host, 0);
+}
+
+fn stepDecodeMtp(
+    state: *CoreState,
+    in: *const abi.SfStepInput,
+    out: *abi.SfStepOutput,
+    flags: u32,
+    top_k: u32,
+) CoreError!void {
+    const n = in.num_slots;
+    const slot_ids: [*]const u32 = @ptrCast(in.slot_ids);
+    const pos_offsets: [*]const u32 = @ptrCast(in.pos_offsets);
+    const token_ids: [*]const u32 = @ptrCast(in.token_ids);
+    const out_tokens_host: [*]u32 = @ptrCast(out.out_tokens);
+    const out_acc_host: [*]u32 = @ptrCast(out.out_accepted_counts.?);
+    const want_topk = (flags & abi.SF_STEP_FLAG_RETURN_TOPK) != 0;
+    _ = want_topk;
+    const base_k: u32 = if (n == 1) 3 else 1;
+    const max_emit_cap: u32 = out.out_tokens_cap / n;
+    const k_cap: u32 = if (max_emit_cap >= 1) @min(config.MTP_MAX_DRAFT, max_emit_cap - 1) else 0;
+    var seq_cap: u32 = 0xFFFFFFFF;
+    var max_pos: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const pos = pos_offsets[i];
+        if (pos > max_pos) max_pos = pos;
+        const rem = state.max_seq_len - pos;
+        if (rem <= 1) seq_cap = 0 else if (rem - 1 < seq_cap) seq_cap = rem - 1;
+    }
+    const K: u32 = @min(base_k, @min(k_cap, seq_cap));
+    if (K == 0) {
+        try runPlainDecode(state, n, slot_ids, pos_offsets, token_ids, out_tokens_host, flags, top_k);
         i = 0;
+        while (i < n) : (i += 1) out_acc_host[i] = 1;
+        try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(slot_ids), @as(usize, n) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+        cuda.nc_gather_hidden_to_slots(@ptrCast(state.final_hidden.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @intCast(n), @intCast(config.DIM), state.stream);
+        try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+        return;
+    }
+    try uploadSlotPtrs(state);
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.mtp_anchor_dev.?), @ptrCast(token_ids), @as(usize, n) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.mtp_pos_dev.?), @ptrCast(pos_offsets), @as(usize, n) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(slot_ids), @as(usize, n) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    const all_short = (max_pos + K - 1 <= config.DSA_TOPK);
+    const all_long = (max_pos > config.DSA_TOPK);
+    const draft_long = all_long;
+    const draft_grid: u32 = if (all_long) dsaGridForMax(max_pos + K - 1) else 1;
+    var draft_launched = false;
+    if (!state.prof_active and (all_short or all_long)) {
+        if (getOrCaptureDraftGraph(state, n, K, draft_long, draft_grid)) |exec| {
+            if (cuda.cudaGraphLaunch(exec, state.stream) == 0) {
+                state.last_graphs_replayed += 1;
+                draft_launched = true;
+            }
+        }
+    }
+    if (!draft_launched) {
+        var d: u32 = 0;
+        while (d < K) : (d += 1) {
+            cuda.nc_mtp_build_draft_rows(@ptrCast(state.mtp_anchor_dev.?), @ptrCast(state.draft_tokens_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_pos_dev.?), @ptrCast(state.d_tokens_dev.?), @ptrCast(state.row_slot_dev.?), @ptrCast(state.row_pos_dev.?), @intCast(n), @intCast(d), state.stream);
+            if (d == 0) {
+                cuda.nc_gather_slot_hidden(@ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_hidden_cur.?), @intCast(n), @intCast(config.DIM), state.stream);
+            }
+            const q_max: u32 = max_pos - 1 + d;
+            const long_d = (q_max + 1 > config.DSA_TOPK);
+            try mtpLayerForward(state, n, long_d, dsaGridForMax(q_max + 1), d);
+            try mtpDraftHead(state, n, d);
+        }
+    }
+    const total_rows: u32 = n * (K + 1);
+    cuda.nc_mtp_build_verify(@ptrCast(state.mtp_anchor_dev.?), @ptrCast(state.draft_tokens_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_pos_dev.?), @ptrCast(state.slot_conv_ptrs_dev.?), @ptrCast(state.slot_ssm_ptrs_dev.?), @ptrCast(state.d_tokens_dev.?), @ptrCast(state.row_slot_dev.?), @ptrCast(state.row_pos_dev.?), @ptrCast(state.slot_descs_dev.?), @intCast(n), @intCast(K), state.stream);
+    i = 0;
+    while (i < n) : (i += 1) {
+        try slotSnapshotState(state, slot_ids[i]);
+    }
+    const max_valid_v: u32 = max_pos + K + 1;
+    const verify_long = max_valid_v > config.DSA_TOPK;
+    const verify_grid = dsaGridForMax(max_valid_v);
+    var verify_launched = false;
+    if (!state.prof_active) {
+        if (getOrCaptureVerifyGraph(state, n, total_rows, verify_long, verify_grid)) |exec| {
+            if (cuda.cudaGraphLaunch(exec, state.stream) == 0) {
+                state.last_graphs_replayed += 1;
+                verify_launched = true;
+            }
+        }
+    }
+    if (!verify_launched) {
+        try forwardBatchCore(state, total_rows, n, verify_long, verify_grid, true);
+        profMark(state, P_MTP_VERIFY, 1);
+        decodeTailCore(state, state.final_hidden.?, total_rows, state.verify_target_dev.?);
+    }
+    cuda.nc_mtp_accept_greedy(@ptrCast(state.draft_tokens_dev.?), @ptrCast(state.verify_target_dev.?), @ptrCast(state.accepted_dev.?), @ptrCast(state.out_accepted_counts_dev.?), @ptrCast(state.out_tokens_dev.?), @intCast(n), @intCast(K), state.stream);
+    const conv_bytes: u32 = config.N_GDP * config.GDP_CONV_DIM * 3 * 2;
+    const ssm_bytes: u32 = config.N_GDP * config.GDP_HEADS * 64 * 128 * 4;
+    cuda.nc_copy_state_cond(@ptrCast(state.slot_snap_conv_ptrs_dev.?), @ptrCast(state.slot_conv_ptrs_dev.?), @ptrCast(state.slot_snap_ssm_ptrs_dev.?), @ptrCast(state.slot_ssm_ptrs_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.accepted_dev.?), @intCast(n), @intCast(K), @intCast(conv_bytes), @intCast(ssm_bytes), state.stream);
+    cuda.nc_build_rollback_descs(@ptrCast(state.accepted_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_pos_dev.?), @ptrCast(state.slot_conv_ptrs_dev.?), @ptrCast(state.slot_ssm_ptrs_dev.?), @ptrCast(state.rollback_descs_dev.?), @intCast(n), @intCast(K), state.stream);
+    var bi: u32 = 0;
+    while (bi < config.N_BLOCKS) : (bi += 1) {
+        const blk = &state.weights.blocks[bi];
+        if (blk.spec.mixer != .gdp) continue;
+        const gidx: usize = @intCast(blk.spec.gdp_idx);
+        const qkv_in = state.gdp_save_qkv.? + gidx * @as(usize, MAX_VERIFY_ROWS) * config.GDP_CONV_DIM;
+        const db_in = state.gdp_save_db.? + gidx * @as(usize, MAX_VERIFY_ROWS) * config.GDP_DB_DIM;
+        cuda.nc_gdp_causal_conv1d_silu_slots(@ptrCast(qkv_in), @intCast(config.GDP_CONV_DIM), @ptrCast(blk.gdp.conv_weight.?), @ptrCast(state.rollback_descs_dev.?), @intCast(n), @intCast(blk.spec.gdp_idx), @ptrCast(state.gdp_qkv_conv.?), @intCast(config.GDP_CONV_DIM), state.stream);
+        cuda.nc_gdp_householder3_slots(@ptrCast(state.gdp_qkv_conv.?), @ptrCast(db_in), @ptrCast(blk.gdp.A_log.?), @ptrCast(blk.gdp.dt_bias.?), @ptrCast(state.rollback_descs_dev.?), @intCast(n), @intCast(blk.spec.gdp_idx), @ptrCast(state.gdp_attn_out.?), @intCast(config.GDP_HEADS), config.GDP_DECAY_LOWER_BOUND, state.stream);
+    }
+    cuda.nc_mtp_update_hidden(@ptrCast(state.final_hidden.?), @ptrCast(state.accepted_dev.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @intCast(n), @intCast(K), @intCast(config.DIM), state.stream);
+    profMark(state, P_MTP_ROLLBACK, 1);
+    const drafts_last = state.draft_tokens_dev.? + @as(usize, K - 1) * n;
+    cuda.nc_mtp_build_catchup(@ptrCast(drafts_last), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.mtp_pos_dev.?), @ptrCast(state.d_tokens_dev.?), @ptrCast(state.row_slot_dev.?), @ptrCast(state.row_pos_dev.?), @intCast(n), @intCast(K), state.stream);
+    cuda.nc_mtp_gather_catchup_hidden(@ptrCast(state.final_hidden.?), @ptrCast(state.mtp_hidden_cur.?), @intCast(n), @intCast(K), @intCast(config.DIM), state.stream);
+    const max_valid_c: u32 = max_pos + K;
+    try mtpCacheOnlyForward(state, n, max_valid_c > config.DSA_TOPK, dsaGridForMax(max_valid_c));
+    profMark(state, P_MTP_CATCHUP, 1);
+    try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(out_acc_host), @ptrCast(state.out_accepted_counts_dev.?), @as(usize, n) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+    var total_emitted: u32 = 0;
+    i = 0;
+    while (i < n) : (i += 1) total_emitted += out_acc_host[i];
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(out_tokens_host), @ptrCast(state.out_tokens_dev.?), @as(usize, total_emitted) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+    i = 0;
+    while (i < n) : (i += 1) {
+        const id = slot_ids[i];
+        state.slots[id].seq_len += out_acc_host[i];
+        state.slots[id].snap_valid = false;
+    }
+}
+
+fn stepDecode(
+    state: *CoreState,
+    in: *const abi.SfStepInput,
+    out: *abi.SfStepOutput,
+    flags: u32,
+    top_k: u32,
+) CoreError!void {
+    if ((flags & abi.SF_STEP_FLAG_USE_MTP) != 0) {
+        return stepDecodeMtp(state, in, out, flags, top_k);
+    }
+    const num_slots = in.num_slots;
+    const slot_ids: [*]const u32 = @ptrCast(in.slot_ids);
+    const pos_offsets: [*]const u32 = @ptrCast(in.pos_offsets);
+    const token_ids: [*]const u32 = @ptrCast(in.token_ids);
+    const want_topk = (flags & abi.SF_STEP_FLAG_RETURN_TOPK) != 0;
+    const out_tokens_host: [*]u32 = @ptrCast(out.out_tokens);
+    const out_ids_host: [*]u32 = if (want_topk) @ptrCast(out.out_top_ids) else undefined;
+    const out_logits_host: [*]f32 = if (want_topk) @ptrCast(out.out_top_logits) else undefined;
+    const out_lse_host: [*]f32 = if (want_topk) @ptrCast(out.out_row_lse) else undefined;
+    if (want_topk) {
+        var descs: [MAX_SLOTS]config.GdpSlotDesc = undefined;
+        var row_slot_host: [MAX_SLOTS]u32 = undefined;
+        var row_pos_host: [MAX_SLOTS]u32 = undefined;
+        var i: u32 = 0;
         while (i < num_slots) : (i += 1) {
-            out_tokens_host[i] = out_ids_host[@as(usize, i) * top_k];
+            const id = slot_ids[i];
+            const pos = pos_offsets[i];
+            const slot = &state.slots[id];
+            descs[i] = .{ .row0 = @intCast(i), .rows = 1, .start_pos = @intCast(pos), .pad = 0, .conv_state = @ptrCast(slot.conv_state), .ssm_state = @ptrCast(slot.ssm_state) };
+            row_slot_host[i] = id;
+            row_pos_host[i] = pos;
+        }
+        try uploadStepInputs(state, num_slots, num_slots, descs[0..num_slots], row_slot_host[0..num_slots], row_pos_host[0..num_slots], token_ids[0..num_slots]);
+        const long_ctx = anyLongRow(row_pos_host[0..num_slots]);
+        try forwardBatchCore(state, num_slots, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..num_slots]), false);
+        try computeTopkForRows(state, state.final_hidden.?, num_slots, top_k, out_ids_host, out_logits_host, out_lse_host, 0);
+        var j: u32 = 0;
+        while (j < num_slots) : (j += 1) {
+            out_tokens_host[j] = out_ids_host[@as(usize, j) * top_k];
+        }
+        j = 0;
+        while (j < num_slots) : (j += 1) {
+            state.slots[slot_ids[j]].seq_len += 1;
         }
     } else {
-        try computeArgmaxForRows(state, state.final_hidden.?, num_slots, out_tokens_host, 0);
+        try runPlainDecode(state, num_slots, slot_ids, pos_offsets, token_ids, out_tokens_host, flags, top_k);
     }
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(slot_ids), @as(usize, num_slots) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    cuda.nc_gather_hidden_to_slots(@ptrCast(state.final_hidden.?), @ptrCast(state.mtp_slot_ids_dev.?), @ptrCast(state.slot_mtp_hidden_ptrs_dev.?), @intCast(num_slots), @intCast(config.DIM), state.stream);
 }
 
 fn stepVerify(
@@ -1536,7 +2344,12 @@ fn stepVerify(
     const out_logits_host: [*]f32 = if (want_topk) @ptrCast(out.out_top_logits) else undefined;
     const out_lse_host: [*]f32 = if (want_topk) @ptrCast(out.out_row_lse) else undefined;
 
+    var descs: [MAX_SLOTS]config.GdpSlotDesc = undefined;
+    var row_slot_host: [MAX_CHUNK_ROWS]u32 = undefined;
+    var row_pos_host: [MAX_CHUNK_ROWS]u32 = undefined;
+    var tokens_flat: [MAX_CHUNK_ROWS]u32 = undefined;
     var cursor: u32 = 0;
+    var row0: u32 = 0;
     var i: u32 = 0;
     while (i < num_slots) : (i += 1) {
         const id = slot_ids[i];
@@ -1547,30 +2360,49 @@ fn stepVerify(
         var r: u32 = 0;
         while (r < rc) : (r += 1) {
             slot.pending_tokens[r] = token_ids[cursor + r];
+            row_slot_host[row0 + r] = id;
+            row_pos_host[row0 + r] = pos + r;
+            tokens_flat[row0 + r] = token_ids[cursor + r];
         }
+        descs[i] = .{ .row0 = @intCast(row0), .rows = @intCast(rc), .start_pos = @intCast(pos), .pad = 0, .conv_state = @ptrCast(slot.conv_state), .ssm_state = @ptrCast(slot.ssm_state) };
         slot.pending_count = rc;
         slot.pending_pos = pos;
-        var descs: [1]config.GdpSlotDesc = .{.{ .row0 = 0, .rows = @intCast(rc), .start_pos = @intCast(pos), .pad = 0, .conv_state = @ptrCast(slot.conv_state), .ssm_state = @ptrCast(slot.ssm_state) }};
-        var row_slot_host: [MAX_VERIFY_ROWS]u32 = undefined;
-        var row_pos_host: [MAX_VERIFY_ROWS]u32 = undefined;
-        r = 0;
-        while (r < rc) : (r += 1) {
-            row_slot_host[r] = id;
-            row_pos_host[r] = pos + r;
-        }
-        try forwardBatch(state, rc, 1, descs[0..1], row_slot_host[0..rc], row_pos_host[0..rc], token_ids[cursor..cursor + rc]);
-        if (want_topk) {
-            try computeTopkForRows(state, state.final_hidden.?, rc, top_k, out_ids_host, out_logits_host, out_lse_host, cursor);
-            r = 0;
-            while (r < rc) : (r += 1) {
-                out_tokens_host[cursor + r] = out_ids_host[@as(usize, cursor + r) * top_k];
-            }
-        } else {
-            try computeArgmaxForRows(state, state.final_hidden.?, rc, out_tokens_host, cursor);
-        }
-        try slotRestoreSnapshotState(state, id);
-        slot.pending_verify = rc;
+        row0 += rc;
         cursor += rc;
+    }
+    const total_rows = row0;
+    try uploadStepInputs(state, total_rows, num_slots, descs[0..num_slots], row_slot_host[0..total_rows], row_pos_host[0..total_rows], tokens_flat[0..total_rows]);
+    const long_ctx = anyLongRow(row_pos_host[0..total_rows]);
+    if (want_topk) {
+        try forwardBatchCore(state, total_rows, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..total_rows]), false);
+        try computeTopkForRows(state, state.final_hidden.?, total_rows, top_k, out_ids_host, out_logits_host, out_lse_host, 0);
+        var r: u32 = 0;
+        while (r < total_rows) : (r += 1) {
+            out_tokens_host[r] = out_ids_host[@as(usize, r) * top_k];
+        }
+    } else {
+        var launched = false;
+        if (!state.prof_active) {
+            if (getOrCaptureTrunkGraph(state, num_slots, total_rows, long_ctx)) |exec| {
+                if (cuda.cudaGraphLaunch(exec, state.stream) == 0) {
+                    state.last_graphs_replayed = 1;
+                    launched = true;
+                }
+            }
+        }
+        if (launched) {
+            try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
+            try cudaCheck(cuda.cudaMemcpy(@ptrCast(out_tokens_host), @ptrCast(state.out_tokens_dev.?), @as(usize, total_rows) * 4, cuda.MEMCPY_DEVICE_TO_HOST));
+        } else {
+            try forwardBatchCore(state, total_rows, num_slots, long_ctx, computeDsaGrid(row_pos_host[0..total_rows]), false);
+            try computeArgmaxForRows(state, state.final_hidden.?, total_rows, out_tokens_host, 0);
+        }
+    }
+    i = 0;
+    while (i < num_slots) : (i += 1) {
+        const id = slot_ids[i];
+        try slotRestoreSnapshotState(state, id);
+        state.slots[id].pending_verify = row_counts[i];
     }
 }
 
@@ -1596,7 +2428,10 @@ fn step(
     if (!state.weights_loaded) return failCore(state, abi.SF_ERR_INTERNAL, "weights not loaded");
     const flags = inp.flags;
     if ((flags & ~SUPPORTED_FLAGS) != 0) return failCore(state, abi.SF_ERR_UNSUPPORTED, "unsupported or unknown SF_STEP_FLAG_* bit");
-    if ((flags & abi.SF_STEP_FLAG_USE_MTP) != 0) return failCore(state, abi.SF_ERR_UNSUPPORTED, "SF_STEP_FLAG_USE_MTP not supported");
+    if ((flags & abi.SF_STEP_FLAG_USE_MTP) != 0) {
+        if (inp.mode != abi.SF_STEP_DECODE) return failCore(state, abi.SF_ERR_INVALID_ARG, "SF_STEP_FLAG_USE_MTP requires DECODE");
+        if (out.out_accepted_counts == null) return failCore(state, abi.SF_ERR_INVALID_ARG, "DECODE|USE_MTP requires out_accepted_counts");
+    }
     if ((flags & abi.SF_STEP_FLAG_ALL_ROW_LOGITS) != 0 and (inp.mode != abi.SF_STEP_PREFILL or (flags & abi.SF_STEP_FLAG_RETURN_TOPK) == 0)) {
         return failCore(state, abi.SF_ERR_INVALID_ARG, "ALL_ROW_LOGITS requires PREFILL|RETURN_TOPK");
     }
@@ -1695,6 +2530,10 @@ fn step(
         }
     }
     const start_ns = libc.nowNs();
+    const capture_phase = (flags & abi.SF_STEP_FLAG_CAPTURE_PHASE) != 0 and opt_tel != null;
+    state.prof_active = capture_phase;
+    state.last_graphs_replayed = 0;
+    if (capture_phase) profBegin(state);
     const res = switch (inp.mode) {
         abi.SF_STEP_PREFILL => stepPrefill(state, inp, out, flags, inp.top_k),
         abi.SF_STEP_DECODE => stepDecode(state, inp, out, flags, inp.top_k),
@@ -1710,26 +2549,99 @@ fn step(
     };
     if (cuda.cudaStreamSynchronize(state.stream) != 0) return failCore(state, abi.SF_ERR_BACKEND, "CUDA stream sync failed after step");
     const elapsed_ns: u64 = libc.nowNs() - start_ns;
+    if (capture_phase) {
+        profMark(state, P_OTHER, 0);
+        profEnd(state);
+    }
+    state.prof_active = false;
     if (opt_tel) |tel| {
-        tel.graphs_replayed = 0;
+        tel.graphs_replayed = state.last_graphs_replayed;
         tel.total_launches = 0;
         tel.kv_pages_used = computeKvPagesUsed(state);
-        tel.core_host_ns = elapsed_ns;
-        tel.gpu_step_ns = elapsed_ns;
-        if ((flags & abi.SF_STEP_FLAG_CAPTURE_PHASE) != 0 and tel.phases_cap > 0 and tel.phases != null) {
+        var gpu_ns: u64 = 0;
+        var launches: u32 = 0;
+        if (capture_phase) {
+            var pi: u32 = 0;
+            while (pi < PHASE_COUNT) : (pi += 1) {
+                gpu_ns += state.prof_phase_ns[pi];
+                launches += state.prof_phase_launches[pi];
+            }
+        }
+        tel.total_launches = launches;
+        tel.gpu_step_ns = if (capture_phase and gpu_ns > 0) gpu_ns else elapsed_ns;
+        tel.core_host_ns = if (elapsed_ns > tel.gpu_step_ns) elapsed_ns - tel.gpu_step_ns else 0;
+        if (capture_phase and tel.phases_cap > 0 and tel.phases != null) {
             const phases: [*]abi.SfPhaseSample = @ptrCast(tel.phases);
-            phases[0] = std.mem.zeroes(abi.SfPhaseSample);
-            phases[0].phase_id = 0;
-            phases[0].launches = 0;
-            phases[0].duration_ns = elapsed_ns;
-            writeCStr(&phases[0].name, "step");
-            tel.phases_written = 1;
+            var written: u32 = 0;
+            var pi2: u32 = 0;
+            while (pi2 < PHASE_COUNT and written < tel.phases_cap) : (pi2 += 1) {
+                if (!state.prof_phase_used[pi2] or state.prof_phase_ns[pi2] == 0) continue;
+                phases[written] = std.mem.zeroes(abi.SfPhaseSample);
+                phases[written].phase_id = pi2;
+                phases[written].launches = state.prof_phase_launches[pi2];
+                phases[written].duration_ns = state.prof_phase_ns[pi2];
+                writeCStr(&phases[written].name, PHASE_NAMES[pi2]);
+                written += 1;
+            }
+            tel.phases_written = written;
         } else {
             tel.phases_written = 0;
         }
     }
     return abi.SF_OK;
 }
+
+fn coreWarmup(core: ?*abi.SfCore, opt_drafter: ?*abi.SfDrafter, params: ?*const abi.SfWarmupParamsV1) callconv(.c) abi.SfStatus {
+    _ = opt_drafter;
+    const state = asState(core) orelse return failThread(abi.SF_ERR_INVALID_ARG, "core_warmup NULL core");
+    const p = params orelse return failCore(state, abi.SF_ERR_INVALID_ARG, "core_warmup NULL params");
+    if (p.struct_size < @sizeOf(abi.SfWarmupParamsV1)) return failCore(state, abi.SF_ERR_INVALID_ARG, "SfWarmupParamsV1.struct_size too small");
+    if ((p.abi_version >> 16) != abi.SF_ABI_VERSION_MAJOR) return failCore(state, abi.SF_ERR_ABI_MISMATCH, "SfWarmupParamsV1 ABI major mismatch");
+    if ((p.flags & ~@as(u32, abi.SF_WARMUP_FLAG_DETERMINISTIC)) != 0) return failCore(state, abi.SF_ERR_UNSUPPORTED, "unknown warmup flags");
+    if (!state.weights_loaded) return failCore(state, abi.SF_ERR_INTERNAL, "weights not loaded");
+    const max_slots = if (p.max_batch_slots == 0) state.max_slots else @min(p.max_batch_slots, state.max_slots);
+    var m: u32 = 1;
+    while (m <= max_slots) : (m += 1) {
+        _ = getOrCaptureTrunkGraph(state, m, m, false);
+    }
+    const dw = if (p.max_draft_width == 0) MAX_DRAFT_WIDTH else @min(p.max_draft_width, MAX_DRAFT_WIDTH);
+    if (dw > 0) {
+        var ns: u32 = 1;
+        while (ns <= max_slots) : (ns += 1) {
+            _ = getOrCaptureTrunkGraph(state, ns, ns * (dw + 1), false);
+            const k: u32 = if (ns == 1) @min(3, dw) else 1;
+            if (k > 0) {
+                _ = getOrCaptureDraftGraph(state, ns, k, false, 1);
+                _ = getOrCaptureVerifyGraph(state, ns, ns * (k + 1), false, 1);
+            }
+        }
+    }
+    return abi.SF_OK;
+}
+
+fn coreQueryLimits(core: ?*const abi.SfCore, out_limits: ?*abi.SfCoreLimitsV1) callconv(.c) abi.SfStatus {
+    _ = asConstState(core) orelse return failThread(abi.SF_ERR_INVALID_ARG, "core_query_limits NULL core");
+    const lim = out_limits orelse return failThread(abi.SF_ERR_INVALID_ARG, "core_query_limits NULL out_limits");
+    if (lim.struct_size < @sizeOf(abi.SfCoreLimitsV1)) return failThread(abi.SF_ERR_INVALID_ARG, "SfCoreLimitsV1.struct_size too small");
+    if ((lim.abi_version >> 16) != abi.SF_ABI_VERSION_MAJOR) return failThread(abi.SF_ERR_ABI_MISMATCH, "SfCoreLimitsV1 ABI major mismatch");
+    lim.struct_size = @sizeOf(abi.SfCoreLimitsV1);
+    lim.abi_version = abi.SF_ABI_VERSION;
+    lim.max_verify_tokens = MAX_SLOTS * (MAX_DRAFT_WIDTH + 1);
+    lim.max_logit_rows = MAX_SLOTS * (MAX_DRAFT_WIDTH + 1);
+    lim.max_prefill_tokens = 0;
+    lim.flags = 0;
+    return abi.SF_OK;
+}
+
+const WARMUP_EXT_V1: abi.SfWarmupExtV1 = .{
+    .header = .{ .struct_size = @sizeOf(abi.SfWarmupExtV1), .abi_version = abi.SF_ABI_VERSION },
+    .core_warmup = coreWarmup,
+};
+
+const CORE_LIMITS_EXT_V1: abi.SfCoreLimitsExtV1 = .{
+    .header = .{ .struct_size = @sizeOf(abi.SfCoreLimitsExtV1), .abi_version = abi.SF_ABI_VERSION },
+    .core_query_limits = coreQueryLimits,
+};
 
 const CORE_VTABLE_V1: abi.SfCoreVtableV1 = .{
     .struct_size = @sizeOf(abi.SfCoreVtableV1),
@@ -1769,7 +2681,10 @@ export fn sf_core_export_v1() callconv(.c) *const abi.SfCoreVtableV1 {
 }
 
 export fn sf_core_query_extension_v1(ext_id_opt: ?[*:0]const u8) callconv(.c) ?*const anyopaque {
-    _ = ext_id_opt;
+    const ext_id = ext_id_opt orelse return null;
+    const id = std.mem.span(ext_id);
+    if (std.mem.eql(u8, id, "subframe.warmup.v1")) return @ptrCast(&WARMUP_EXT_V1);
+    if (std.mem.eql(u8, id, "subframe.core_limits.v1")) return @ptrCast(&CORE_LIMITS_EXT_V1);
     return null;
 }
 

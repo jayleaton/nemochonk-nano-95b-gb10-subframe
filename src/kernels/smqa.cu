@@ -100,34 +100,94 @@ __global__ void dsa_score_kernel(
     if (tid < dsa_n_heads) s_w[tid] = weights[static_cast<int64_t>(t) * dsa_n_heads + tid];
     __syncthreads();
     int valid_len = row_pos[t] + 1;
-    int j = blockIdx.x * blockDim.x + tid;
-    if (j >= valid_len) return;
-    const uint8_t* row = slot_idx_base[row_slot[t]] + idx_row_off(layer, j, max_seq_len);
-    float k_scale = reinterpret_cast<const float*>(row + 128)[0];
-    float total = 0.0f;
-    for (int h = 0; h < dsa_n_heads; ++h) {
-        float dot = 0.0f;
-        const uint8_t* kp = row;
-        #pragma unroll
-        for (int d = 0; d < 128; ++d) {
-            dot = fmaf(s_q[h][d], fp8_e4m3_to_float(kp[d]), dot);
+    for (int j = blockIdx.x * blockDim.x + tid; j < valid_len; j += gridDim.x * blockDim.x) {
+        const uint8_t* row = slot_idx_base[row_slot[t]] + idx_row_off(layer, j, max_seq_len);
+        float k_scale = reinterpret_cast<const float*>(row + 128)[0];
+        float total = 0.0f;
+        for (int h = 0; h < dsa_n_heads; ++h) {
+            float dot = 0.0f;
+            const uint8_t* kp = row;
+            #pragma unroll
+            for (int d = 0; d < 128; ++d) {
+                dot = fmaf(s_q[h][d], fp8_e4m3_to_float(kp[d]), dot);
+            }
+            total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
         }
-        total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
+        scores[static_cast<int64_t>(t) * max_seq_len + j] = total * k_scale;
     }
-    scores[static_cast<int64_t>(t) * max_seq_len + j] = total * k_scale;
 }
 
 extern "C" void nc_dsa_score(
     const void* q_fp8, const void* weights, const void* slot_idx_base, void* scores,
     const void* row_pos, const void* row_slot,
-    int T, int max_seq_len, int layer, int num_layers, int dsa_n_heads, int max_valid_len, void* stream)
+    int T, int max_seq_len, int layer, int num_layers, int dsa_n_heads, int grid_blocks, void* stream)
 {
-    dim3 grid((max_valid_len + 255) / 256, T);
+    int gx = grid_blocks > 0 ? grid_blocks : 1;
+    dim3 grid(gx, T);
     dsa_score_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint8_t*>(q_fp8), static_cast<const float*>(weights),
         static_cast<const uint8_t* const*>(slot_idx_base), static_cast<float*>(scores),
         static_cast<const int*>(row_pos), static_cast<const int*>(row_slot),
         T, max_seq_len, layer, num_layers, dsa_n_heads);
+}
+
+__global__ void dsa_gather_subrows_kernel(
+    const uint8_t* __restrict__ q_fp8_rows,
+    const float* __restrict__ weights_rows,
+    const int* __restrict__ row_pos,
+    const int* __restrict__ row_slot,
+    uint8_t* __restrict__ q_fp8_out,
+    float* __restrict__ weights_out,
+    int* __restrict__ sub_pos,
+    int* __restrict__ sub_slot,
+    int row0, int sub, int dsa_n_heads)
+{
+    int i = blockIdx.x;
+    if (i >= sub) return;
+    int r = row0 + i;
+    int tid = threadIdx.x;
+    if (tid < 128) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(q_fp8_rows + static_cast<int64_t>(r) * 512);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(q_fp8_out + static_cast<int64_t>(i) * 512);
+        dst[tid] = src[tid];
+    }
+    if (tid < dsa_n_heads) weights_out[static_cast<int64_t>(i) * dsa_n_heads + tid] = weights_rows[static_cast<int64_t>(r) * dsa_n_heads + tid];
+    if (tid == 0) {
+        sub_pos[i] = row_pos[r];
+        sub_slot[i] = row_slot[r];
+    }
+}
+
+extern "C" void nc_dsa_gather_subrows(
+    const void* q_fp8_rows, const void* weights_rows, const void* row_pos, const void* row_slot,
+    void* q_fp8_out, void* weights_out, void* sub_pos, void* sub_slot,
+    int row0, int sub, int dsa_n_heads, void* stream)
+{
+    dsa_gather_subrows_kernel<<<sub, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(q_fp8_rows), static_cast<const float*>(weights_rows),
+        static_cast<const int*>(row_pos), static_cast<const int*>(row_slot),
+        static_cast<uint8_t*>(q_fp8_out), static_cast<float*>(weights_out),
+        static_cast<int*>(sub_pos), static_cast<int*>(sub_slot),
+        row0, sub, dsa_n_heads);
+}
+
+__global__ void dsa_scatter_topk_kernel(
+    const int32_t* __restrict__ topk_tmp,
+    int32_t* __restrict__ idx_topk,
+    int row0, int sub, int topk)
+{
+    int i = blockIdx.x;
+    if (i >= sub) return;
+    const int32_t* src = topk_tmp + static_cast<int64_t>(i) * topk;
+    int32_t* dst = idx_topk + static_cast<int64_t>(row0 + i) * topk;
+    for (int j = threadIdx.x; j < topk; j += blockDim.x) dst[j] = src[j];
+}
+
+extern "C" void nc_dsa_scatter_topk(
+    const void* topk_tmp, void* idx_topk, int row0, int sub, int topk, void* stream)
+{
+    dsa_scatter_topk_kernel<<<sub, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int32_t*>(topk_tmp), static_cast<int32_t*>(idx_topk), row0, sub, topk);
 }
 
 __device__ __forceinline__ uint32_t float_to_ord(float f) {

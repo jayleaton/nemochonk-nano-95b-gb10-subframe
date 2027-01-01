@@ -32,10 +32,12 @@ pub fn build(b: *std.Build) void {
     });
 
     for (KERNELS) |name| {
-        const cmd = b.addSystemCommand(&.{ nvcc, "-O3", "-std=c++17", "--use_fast_math" });
+        const cmd = b.addSystemCommand(&.{ nvcc, "-O3", "-std=c++17", "--use_fast_math", "-I/usr/local/cuda/include/cccl" });
         cmd.addArg(b.fmt("-gencode=arch=compute_{d}a,code=sm_{d}a", .{ sm, sm }));
         cmd.addArg("-Xcompiler");
         cmd.addArg("-fPIC");
+        cmd.addArg("-Xcompiler");
+        cmd.addArg("-mno-outline-atomics");
         cmd.addPrefixedDirectoryArg("-I", b.path("src/kernels"));
         cmd.addArg("-c");
         cmd.addFileArg(b.path(b.fmt("src/kernels/{s}.cu", .{name})));
@@ -50,6 +52,7 @@ pub fn build(b: *std.Build) void {
     mod.linkSystemLibrary("pthread", .{});
     mod.linkSystemLibrary("dl", .{});
     mod.linkSystemLibrary("m", .{});
+    mod.linkSystemLibrary("atomic", .{});
     mod.linkSystemLibrary("stdc++", .{});
     mod.linkSystemLibrary("gcc_s", .{});
 

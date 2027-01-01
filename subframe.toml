@@ -8,7 +8,7 @@ library = "./libnemochonk_nano_subframe.so"
 model = "../models/NemoChonk-Nano-95B-A7B-Preview"
 model_name = "nemochonk-nano-95b-a7b-subframe"
 device = 0
-spec_mode = "off"
+spec_mode = "mtp"
 drafter = "none"
 
 [serve]

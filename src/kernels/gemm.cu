@@ -1,7 +1,65 @@
 #include "common.cuh"
 
+// ---------------------------------------------------------------------------
+// MXFP8 decode GEMV
+// ---------------------------------------------------------------------------
+
+template <bool F32_OUT>
+__global__ void gemv_mxfp8_m1_kernel(
+    const bf16* __restrict__ X,
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    void* __restrict__ Y_ptr,
+    int N, int K)
+{
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (n >= N) return;
+    int nbk = K / 32;
+    const uint8_t* wrow = W_data + static_cast<int64_t>(n) * K;
+    const uint8_t* srow = W_scale + static_cast<int64_t>(n) * nbk;
+    float acc = 0.0f;
+    for (int bk = lane; bk < nbk; bk += 32) {
+        float sc = ue8m0_to_float(ld_cs_u8(srow + bk));
+        const uint4* wp = reinterpret_cast<const uint4*>(wrow + bk * 32);
+        uint4 w0 = ld_cs_u4(wp);
+        uint4 w1 = ld_cs_u4(wp + 1);
+        const uint16_t* w16_0 = reinterpret_cast<const uint16_t*>(&w0);
+        const uint16_t* w16_1 = reinterpret_cast<const uint16_t*>(&w1);
+        float2 wf[16];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            wf[j] = decode_fp8x2(w16_0[j]);
+            wf[8 + j] = decode_fp8x2(w16_1[j]);
+        }
+        const uint4* xp = reinterpret_cast<const uint4*>(X + bk * 32);
+        float bs0 = 0.f, bs1 = 0.f, bs2 = 0.f, bs3 = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint4 xv = ld_ca_u4(xp + c);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __bfloat1622float2(x2[j]);
+                int idx = c * 4 + j;
+                if ((idx & 3) == 0) { bs0 = fmaf(wf[idx].x, xf.x, bs0); bs0 = fmaf(wf[idx].y, xf.y, bs0); }
+                else if ((idx & 3) == 1) { bs1 = fmaf(wf[idx].x, xf.x, bs1); bs1 = fmaf(wf[idx].y, xf.y, bs1); }
+                else if ((idx & 3) == 2) { bs2 = fmaf(wf[idx].x, xf.x, bs2); bs2 = fmaf(wf[idx].y, xf.y, bs2); }
+                else { bs3 = fmaf(wf[idx].x, xf.x, bs3); bs3 = fmaf(wf[idx].y, xf.y, bs3); }
+            }
+        }
+        acc = fmaf((bs0 + bs1) + (bs2 + bs3), sc, acc);
+    }
+    float sum = warp_sum(acc);
+    if (lane == 0) {
+        if constexpr (F32_OUT) reinterpret_cast<float*>(Y_ptr)[n] = sum;
+        else reinterpret_cast<bf16*>(Y_ptr)[n] = f2bf(sum);
+    }
+}
+
 template <int MAX_M, bool F32_OUT>
-__global__ void gemv_mxfp8_kernel(
+__global__ void gemv_mxfp8_multi_kernel(
     const bf16* __restrict__ X,
     const uint8_t* __restrict__ W_data,
     const uint8_t* __restrict__ W_scale,
@@ -28,14 +86,14 @@ __global__ void gemv_mxfp8_kernel(
         float2 wf[16];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            wf[j]     = decode_fp8x2(w16_0[j]);
+            wf[j] = decode_fp8x2(w16_0[j]);
             wf[8 + j] = decode_fp8x2(w16_1[j]);
         }
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < M) {
                 const uint4* xp = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * K + bk * 32);
-                float bs = 0.0f;
+                float bs0 = 0.f, bs1 = 0.f;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     uint4 xv = ld_ca_u4(xp + c);
@@ -43,11 +101,12 @@ __global__ void gemv_mxfp8_kernel(
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         float2 xf = __bfloat1622float2(x2[j]);
-                        bs = fmaf(wf[c * 4 + j].x, xf.x, bs);
-                        bs = fmaf(wf[c * 4 + j].y, xf.y, bs);
+                        int idx = c * 4 + j;
+                        if ((idx & 1) == 0) { bs0 = fmaf(wf[idx].x, xf.x, bs0); bs0 = fmaf(wf[idx].y, xf.y, bs0); }
+                        else { bs1 = fmaf(wf[idx].x, xf.x, bs1); bs1 = fmaf(wf[idx].y, xf.y, bs1); }
                     }
                 }
-                acc[m] = fmaf(bs, sc, acc[m]);
+                acc[m] = fmaf(bs0 + bs1, sc, acc[m]);
             }
         }
     }
@@ -56,18 +115,64 @@ __global__ void gemv_mxfp8_kernel(
         if (m < M) {
             float sum = warp_sum(acc[m]);
             if (lane == 0) {
-                if constexpr (F32_OUT) {
-                    reinterpret_cast<float*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = sum;
-                } else {
-                    reinterpret_cast<bf16*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = f2bf(sum);
-                }
+                if constexpr (F32_OUT) reinterpret_cast<float*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = sum;
+                else reinterpret_cast<bf16*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = f2bf(sum);
             }
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// BF16 decode GEMV
+// ---------------------------------------------------------------------------
+
+template <int SPLIT, bool F32_OUT>
+__global__ void gemv_bf16_m1_split_kernel(
+    const bf16* __restrict__ X,
+    const bf16* __restrict__ W,
+    void* __restrict__ Y_ptr,
+    int N, int K)
+{
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_BLOCK = WARPS / SPLIT;
+    int row_in_block = warp / SPLIT;
+    int split_id = warp % SPLIT;
+    int n = blockIdx.x * ROWS_PER_BLOCK + row_in_block;
+    if (n >= N) return;
+    const bf16* wrow = W + static_cast<int64_t>(n) * K;
+    int chunk = K / SPLIT;
+    int base0 = split_id * chunk;
+    float acc = 0.0f;
+    for (int base = base0 + lane * 8; base < base0 + chunk; base += 256) {
+        uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(wrow + base));
+        uint4 xv = ld_ca_u4(reinterpret_cast<const uint4*>(X + base));
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __bfloat1622float2(w2[j]);
+            float2 xf = __bfloat1622float2(x2[j]);
+            acc = fmaf(wf.x, xf.x, acc);
+            acc = fmaf(wf.y, xf.y, acc);
+        }
+    }
+    acc = warp_sum(acc);
+    __shared__ float s_part[ROWS_PER_BLOCK][SPLIT];
+    if (lane == 0) s_part[row_in_block][split_id] = acc;
+    __syncthreads();
+    if (split_id == 0 && lane == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < SPLIT; ++s) total += s_part[row_in_block][s];
+        if constexpr (F32_OUT) reinterpret_cast<float*>(Y_ptr)[n] = total;
+        else reinterpret_cast<bf16*>(Y_ptr)[n] = f2bf(total);
+    }
+}
+
 template <int MAX_M, bool F32_OUT>
-__global__ void gemv_bf16_kernel(
+__global__ void gemv_bf16_multi_kernel(
     const bf16* __restrict__ X,
     const bf16* __restrict__ W,
     void* __restrict__ Y_ptr,
@@ -96,14 +201,14 @@ __global__ void gemv_bf16_kernel(
             if (m < M) {
                 uint4 xv = ld_ca_u4(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * K + base));
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float bs = 0.0f;
+                float bs0 = 0.0f, bs1 = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     float2 xf = __bfloat1622float2(x2[j]);
-                    bs = fmaf(wf[2 * j], xf.x, bs);
-                    bs = fmaf(wf[2 * j + 1], xf.y, bs);
+                    if ((j & 1) == 0) { bs0 = fmaf(wf[2 * j], xf.x, bs0); bs0 = fmaf(wf[2 * j + 1], xf.y, bs0); }
+                    else { bs1 = fmaf(wf[2 * j], xf.x, bs1); bs1 = fmaf(wf[2 * j + 1], xf.y, bs1); }
                 }
-                acc[m] += bs;
+                acc[m] += bs0 + bs1;
             }
         }
     }
@@ -112,15 +217,16 @@ __global__ void gemv_bf16_kernel(
         if (m < M) {
             float sum = warp_sum(acc[m]);
             if (lane == 0) {
-                if constexpr (F32_OUT) {
-                    reinterpret_cast<float*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = sum;
-                } else {
-                    reinterpret_cast<bf16*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = f2bf(sum);
-                }
+                if constexpr (F32_OUT) reinterpret_cast<float*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = sum;
+                else reinterpret_cast<bf16*>(Y_ptr)[static_cast<int64_t>(m) * N + n] = f2bf(sum);
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Prefill GEMM (M > 16)
+// ---------------------------------------------------------------------------
 
 template <bool F32_OUT>
 __global__ void gemm_mxfp8_kernel(
@@ -262,24 +368,88 @@ __global__ void gemm_bf16_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+template <bool F32_OUT>
+static void launch_mxfp8(
+    const bf16* X, const uint8_t* W_data, const uint8_t* W_scale, void* Y,
+    int M, int N, int K, cudaStream_t st)
+{
+    if (M == 1) {
+        int grid = (N + 7) / 8;
+        gemv_mxfp8_m1_kernel<F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, N, K);
+    } else if (M <= 2) {
+        int grid = (N + 7) / 8;
+        gemv_mxfp8_multi_kernel<2, F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    } else if (M <= 4) {
+        int grid = (N + 15) / 16;
+        gemv_mxfp8_multi_kernel<4, F32_OUT><<<grid, 512, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    } else if (M <= 8) {
+        int grid = (N + 7) / 8;
+        gemv_mxfp8_multi_kernel<8, F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    } else if (M <= 16) {
+        int grid = (N + 7) / 8;
+        gemv_mxfp8_multi_kernel<16, F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    } else if (M <= 32) {
+        int grid = (N + 7) / 8;
+        gemv_mxfp8_multi_kernel<32, F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    } else {
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        gemm_mxfp8_kernel<F32_OUT><<<grid, 256, 0, st>>>(X, W_data, W_scale, Y, M, N, K);
+    }
+}
+
+template <bool F32_OUT>
+static void launch_bf16(
+    const bf16* X, const bf16* W, void* Y,
+    int M, int N, int K, cudaStream_t st)
+{
+    if (M == 1) {
+        if (N <= 256) {
+            int grid = (N + 1) / 2;
+            gemv_bf16_m1_split_kernel<4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
+        } else if (N <= 1024) {
+            int grid = (N + 3) / 4;
+            gemv_bf16_m1_split_kernel<2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
+        } else {
+            int grid = (N + 1) / 2;
+            gemv_bf16_m1_split_kernel<4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, N, K);
+        }
+    } else if (M <= 2) {
+        int grid = (N + 7) / 8;
+        gemv_bf16_multi_kernel<2, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    } else if (M <= 4) {
+        if (N <= 1024) {
+            int grid = (N + 15) / 16;
+            gemv_bf16_multi_kernel<4, F32_OUT><<<grid, 512, 0, st>>>(X, W, Y, M, N, K);
+        } else {
+            int grid = (N + 7) / 8;
+            gemv_bf16_multi_kernel<4, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+        }
+    } else if (M <= 8) {
+        int grid = (N + 7) / 8;
+        gemv_bf16_multi_kernel<8, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    } else if (M <= 16) {
+        int grid = (N + 7) / 8;
+        gemv_bf16_multi_kernel<16, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    } else if (M <= 32) {
+        int grid = (N + 7) / 8;
+        gemv_bf16_multi_kernel<32, F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    } else {
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        gemm_bf16_kernel<F32_OUT><<<grid, 256, 0, st>>>(X, W, Y, M, N, K);
+    }
+}
+
 extern "C" void nc_linear_mxfp8_bf16(
     const void* X, const void* W_data, const void* W_scale, void* Y,
     int M, int N, int K, void* stream)
 {
     if (M <= 0 || N <= 0) return;
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (M <= 16) {
-        int warps = 8;
-        int grid = (N + warps - 1) / warps;
-        gemv_mxfp8_kernel<16, false><<<grid, warps * 32, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
-            static_cast<const uint8_t*>(W_scale), Y, M, N, K);
-    } else {
-        dim3 grid((N + 63) / 64, (M + 63) / 64);
-        gemm_mxfp8_kernel<false><<<grid, 256, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
-            static_cast<const uint8_t*>(W_scale), Y, M, N, K);
-    }
+    launch_mxfp8<false>(static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
+                        static_cast<const uint8_t*>(W_scale), Y, M, N, K, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" void nc_linear_mxfp8_f32(
@@ -287,19 +457,8 @@ extern "C" void nc_linear_mxfp8_f32(
     int M, int N, int K, void* stream)
 {
     if (M <= 0 || N <= 0) return;
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (M <= 16) {
-        int warps = 8;
-        int grid = (N + warps - 1) / warps;
-        gemv_mxfp8_kernel<16, true><<<grid, warps * 32, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
-            static_cast<const uint8_t*>(W_scale), Y, M, N, K);
-    } else {
-        dim3 grid((N + 63) / 64, (M + 63) / 64);
-        gemm_mxfp8_kernel<true><<<grid, 256, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
-            static_cast<const uint8_t*>(W_scale), Y, M, N, K);
-    }
+    launch_mxfp8<true>(static_cast<const bf16*>(X), static_cast<const uint8_t*>(W_data),
+                       static_cast<const uint8_t*>(W_scale), Y, M, N, K, static_cast<cudaStream_t>(stream));
 }
 
 extern "C" void nc_linear_bf16_bf16(
@@ -307,17 +466,8 @@ extern "C" void nc_linear_bf16_bf16(
     int M, int N, int K, void* stream)
 {
     if (M <= 0 || N <= 0) return;
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (M <= 16) {
-        int warps = 8;
-        int grid = (N + warps - 1) / warps;
-        gemv_bf16_kernel<16, false><<<grid, warps * 32, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K);
-    } else {
-        dim3 grid((N + 63) / 64, (M + 63) / 64);
-        gemm_bf16_kernel<false><<<grid, 256, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K);
-    }
+    launch_bf16<false>(static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K,
+                       static_cast<cudaStream_t>(stream));
 }
 
 extern "C" void nc_linear_bf16_f32(
@@ -325,15 +475,6 @@ extern "C" void nc_linear_bf16_f32(
     int M, int N, int K, void* stream)
 {
     if (M <= 0 || N <= 0) return;
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (M <= 16) {
-        int warps = 8;
-        int grid = (N + warps - 1) / warps;
-        gemv_bf16_kernel<16, true><<<grid, warps * 32, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K);
-    } else {
-        dim3 grid((N + 63) / 64, (M + 63) / 64);
-        gemm_bf16_kernel<true><<<grid, 256, 0, st>>>(
-            static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K);
-    }
+    launch_bf16<true>(static_cast<const bf16*>(X), static_cast<const bf16*>(W), Y, M, N, K,
+                      static_cast<cudaStream_t>(stream));
 }

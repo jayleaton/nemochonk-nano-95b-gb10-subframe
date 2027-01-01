@@ -52,7 +52,13 @@ pub const DENSE_HIDDEN: u32 = 12288;
 
 pub const KV_ROW_BYTES: u32 = 528;
 pub const IDX_ROW_BYTES: u32 = 132;
-pub const NUM_SMQA_LAYERS: u32 = N_SMQA; // trunk only (MTP not loaded in Phase 1)
+pub const MTP_LAYER_IDX: u32 = N_SMQA; // 8
+pub const NUM_SMQA_LAYERS: u32 = N_SMQA + 1; // trunk + MTP layer
+pub const MTP_DEPTH: u32 = 3;
+pub const MTP_MAX_DRAFT: u32 = 3;
+pub const MTP_LINEAR_K: u32 = 2 * DIM; // 6144
+pub const PCA_RANK: u32 = 256;
+pub const PCA_SHORTLIST: u32 = 2048;
 
 pub const MAX_SLOTS: u32 = 16;
 pub const MAX_CHUNK_ROWS: u32 = 512;
@@ -205,10 +211,23 @@ pub const BlockWeights = struct {
     moe: MoeWeights = .{},
 };
 
+pub const MtpWeights = struct {
+    mtp_linear: LinearMxfp8 = .{},
+    mtp_norm: ?[*]u16 = null,
+    mtp_norm_e: ?[*]u16 = null,
+    mtp_norm_h: ?[*]u16 = null,
+    attn_norm: ?[*]u16 = null,
+    ffn_norm: ?[*]u16 = null,
+    shortcut_norm: ?[*]u16 = null,
+    smqa: SmqaWeights = .{},
+    moe: MoeWeights = .{},
+};
+
 pub const Weights = struct {
     tok_embeddings: ?[*]u16 = null,
     lm_head: LinearMxfp8 = .{},
     wide_readout_logit: ?[*]u16 = null,
     final_norm: ?[*]u16 = null,
     blocks: [N_BLOCKS]BlockWeights = undefined,
+    mtp: MtpWeights = .{},
 };

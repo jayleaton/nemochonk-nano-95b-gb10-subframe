@@ -1,0 +1,76 @@
+{
+ "schema": 1,
+ "kind": "cold-warm",
+ "testkit": "0.1.0",
+ "kit": "subframe-0.1.0",
+ "dev": false,
+ "recipe": "nemochonk-nano-95b-a7b-subframe",
+ "machine": {
+  "gpu_sku": "host",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64"
+ },
+ "written": "2027-01-01T00:17:45Z",
+ "target": "candidate",
+ "check": "cold_warm",
+ "verdict": "FAIL",
+ "passed": false,
+ "boot_s": 11.042,
+ "page_cache": "kept",
+ "health_probe_ms": 1.46,
+ "cold": {
+  "ok": true,
+  "prompt_tokens": 3155,
+  "completion_tokens": 32,
+  "cached_tokens": 0,
+  "ttft_s": 40.2825,
+  "wall_s": 40.9962,
+  "prefill_tps": 78.32,
+  "decode_tps": 43.44
+ },
+ "warm": {
+  "ok": 2,
+  "total": 2,
+  "ttft_s": 41.748,
+  "decode_tps": 18.99,
+  "cached_tokens": 0
+ },
+ "warm_runs": [
+  {
+   "ok": true,
+   "prompt_tokens": 3266,
+   "completion_tokens": 3,
+   "cached_tokens": 0,
+   "ttft_s": 41.7806,
+   "wall_s": 41.8868,
+   "prefill_tps": 78.17,
+   "decode_tps": 18.83
+  },
+  {
+   "ok": true,
+   "prompt_tokens": 3266,
+   "completion_tokens": 3,
+   "cached_tokens": 0,
+   "ttft_s": 41.7154,
+   "wall_s": 41.8198,
+   "prefill_tps": 78.29,
+   "decode_tps": 19.16
+  }
+ ],
+ "speedup": {
+  "ttft_ratio": 1.0364,
+  "ttft_speedup_x": 0.965,
+  "decode_tps_cold": 43.44,
+  "decode_tps_warm": 18.99
+ },
+ "duration_s": 124.705,
+ "failures": [
+  "warm request had cached_tokens=0 (expected > 0 cache hit)",
+  "warm TTFT (41.7480s) not faster than cold TTFT (40.2825s)"
+ ],
+ "warnings": []
+}
