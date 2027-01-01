@@ -133,22 +133,47 @@ __global__ void moe_dispatch_fused_kernel(
         uint32_t exc = s_warp_offsets[warp] + (inc - c);
         offsets[tid] = exc;
         s_cursor[tid] = exc;
-        if (c > 0u) {
-            uint32_t pos = atomicAdd(&s_nactive, 1u);
-            s_active[pos] = tid;
-        }
     }
     if (tid == 0) offsets[num_experts] = static_cast<uint32_t>(total);
     __syncthreads();
-    for (int i = tid; i < total; i += blockDim.x) {
-        int id = topk_ids[i];
-        if (id >= 0 && id < num_experts) {
-            uint32_t pos = atomicAdd(&s_cursor[id], 1u);
-            group_token[pos] = static_cast<uint32_t>(i / top_k);
-            group_slot[pos] = static_cast<uint32_t>(i);
-            group_weight[pos] = topk_weights[i];
+    uint32_t a = (tid < num_experts && c > 0u) ? 1u : 0u;
+    uint32_t ainc = a;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t v = __shfl_up_sync(0xffffffffu, ainc, off);
+        if (lane >= off) ainc += v;
+    }
+    if (lane == 31) s_warp_sums[warp] = ainc;
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wv = (lane < 16) ? s_warp_sums[lane] : 0u;
+        uint32_t winc = wv;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            uint32_t v = __shfl_up_sync(0xffffffffu, winc, off);
+            if (lane >= off) winc += v;
+        }
+        if (lane < 16) s_warp_offsets[lane] = winc - wv;
+    }
+    __syncthreads();
+    if (tid < num_experts) {
+        uint32_t rank = s_warp_offsets[warp] + (ainc - a);
+        if (c > 0u) s_active[rank] = tid;
+        if (tid == num_experts - 1) s_nactive = s_warp_offsets[warp] + ainc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 0; i < total; ++i) {
+            int id = topk_ids[i];
+            if (id >= 0 && id < num_experts) {
+                uint32_t pos = s_cursor[id]++;
+                group_token[pos] = static_cast<uint32_t>(i / top_k);
+                group_slot[pos] = static_cast<uint32_t>(i);
+                group_weight[pos] = topk_weights[i];
+            }
         }
     }
+    __syncthreads();
     uint32_t nact = s_nactive;
     for (int i = tid; i < max_active; i += blockDim.x) {
         active_experts[i] = (i < static_cast<int>(nact)) ? s_active[i] : -1;
@@ -421,31 +446,89 @@ extern "C" void nc_moe_prefix_sum(const void* counts, void* offsets, void* curso
         static_cast<uint32_t*>(cursor), num_experts);
 }
 
-__global__ void moe_scatter_kernel(
-    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
-    uint32_t* __restrict__ cursor, uint32_t* __restrict__ group_token,
-    uint32_t* __restrict__ group_slot, float* __restrict__ group_weight,
-    int total, int top_k)
+// Deterministic parallel scatter: per-block expert counts -> per-expert prefix over blocks
+// -> each block writes its contiguous assignment range in ascending order.
+__global__ void moe_scatter_block_counts_kernel(
+    const int32_t* __restrict__ topk_ids, uint32_t* __restrict__ block_starts,
+    int total, int num_experts)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    int e = topk_ids[i];
-    uint32_t pos = atomicAdd(&cursor[e], 1u);
-    group_token[pos] = static_cast<uint32_t>(i / top_k);
-    group_slot[pos] = static_cast<uint32_t>(i);
-    group_weight[pos] = topk_weights[i];
+    __shared__ uint32_t s_cnt[512];
+    int tid = threadIdx.x;
+    for (int e = tid; e < num_experts; e += blockDim.x) s_cnt[e] = 0u;
+    __syncthreads();
+    int base = blockIdx.x * blockDim.x;
+    int i = base + tid;
+    if (i < total) {
+        int e = topk_ids[i];
+        if (e >= 0 && e < num_experts) atomicAdd(&s_cnt[e], 1u);
+    }
+    __syncthreads();
+    for (int e = tid; e < num_experts; e += blockDim.x) {
+        block_starts[static_cast<int64_t>(blockIdx.x) * num_experts + e] = s_cnt[e];
+    }
+}
+
+__global__ void moe_scatter_prefix_kernel(
+    uint32_t* __restrict__ block_starts, uint32_t* __restrict__ cursor,
+    int num_blocks, int num_experts)
+{
+    int e = threadIdx.x;
+    if (e >= num_experts) return;
+    uint32_t run = cursor[e];
+    for (int b = 0; b < num_blocks; ++b) {
+        int64_t idx = static_cast<int64_t>(b) * num_experts + e;
+        uint32_t c = block_starts[idx];
+        block_starts[idx] = run;
+        run += c;
+    }
+    cursor[e] = run;
+}
+
+__global__ void moe_scatter_write_kernel(
+    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+    const uint32_t* __restrict__ block_starts, uint32_t* __restrict__ group_token,
+    uint32_t* __restrict__ group_slot, float* __restrict__ group_weight,
+    int total, int top_k, int num_experts)
+{
+    __shared__ uint32_t s_pos[512];
+    int tid = threadIdx.x;
+    for (int e = tid; e < num_experts; e += blockDim.x) {
+        s_pos[e] = block_starts[static_cast<int64_t>(blockIdx.x) * num_experts + e];
+    }
+    __syncthreads();
+    if (tid != 0) return;
+    int base = blockIdx.x * blockDim.x;
+    int end = base + blockDim.x;
+    if (end > total) end = total;
+    for (int i = base; i < end; ++i) {
+        int e = topk_ids[i];
+        if (e >= 0 && e < num_experts) {
+            uint32_t pos = s_pos[e]++;
+            group_token[pos] = static_cast<uint32_t>(i / top_k);
+            group_slot[pos] = static_cast<uint32_t>(i);
+            group_weight[pos] = topk_weights[i];
+        }
+    }
 }
 
 extern "C" void nc_moe_scatter(
-    const void* topk_ids, const void* topk_weights, const void* cursor,
-    void* group_token, void* group_slot, void* group_weight, int total, int top_k, int num_experts, void* stream)
+    const void* topk_ids, const void* topk_weights, void* cursor,
+    void* group_token, void* group_slot, void* group_weight, void* scratch,
+    int total, int top_k, int num_experts, void* stream)
 {
-    (void)num_experts;
-    int grid = (total + 255) / 256;
-    moe_scatter_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    int block = 256;
+    int num_blocks = (total + block - 1) / block;
+    if (num_blocks <= 0) return;
+    uint32_t* block_starts = static_cast<uint32_t*>(scratch);
+    moe_scatter_block_counts_kernel<<<num_blocks, block, 0, st>>>(
+        static_cast<const int32_t*>(topk_ids), block_starts, total, num_experts);
+    moe_scatter_prefix_kernel<<<1, 512, 0, st>>>(
+        block_starts, static_cast<uint32_t*>(cursor), num_blocks, num_experts);
+    moe_scatter_write_kernel<<<num_blocks, block, 0, st>>>(
         static_cast<const int32_t*>(topk_ids), static_cast<const float*>(topk_weights),
-        static_cast<uint32_t*>(const_cast<void*>(cursor)), static_cast<uint32_t*>(group_token),
-        static_cast<uint32_t*>(group_slot), static_cast<float*>(group_weight), total, top_k);
+        block_starts, static_cast<uint32_t*>(group_token), static_cast<uint32_t*>(group_slot),
+        static_cast<float*>(group_weight), total, top_k, num_experts);
 }
 
 // Prefill w1 (original chunked shared-X kernel, used for total_rows > 32).

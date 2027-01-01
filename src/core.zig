@@ -181,6 +181,7 @@ const CoreState = struct {
     moe_tile_offsets: ?[*]u32 = null,
     moe_tile_offsets2: ?[*]u32 = null,
     moe_counter: ?[*]u32 = null,
+    moe_scatter_scratch: ?[*]u32 = null,
     act_fp8: ?[*]u8 = null,
     act_scale: ?[*]u8 = null,
     gdp_scalars: ?[*]f32 = null,
@@ -379,6 +380,9 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_tile_offsets = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
     state.moe_tile_offsets2 = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
     state.moe_counter = try allocScratchTyped(state, u32, 8);
+    const scatter_block: usize = 256;
+    const scatter_blocks: usize = (@as(usize, T) * config.MOE_TOPK + scatter_block - 1) / scatter_block;
+    state.moe_scatter_scratch = try allocScratchTyped(state, u32, scatter_blocks * config.MOE_EXPERTS * 4);
     state.act_fp8 = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.DENSE_HIDDEN);
     state.act_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.DENSE_HIDDEN / 32));
     state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 16 * 4);
@@ -1745,7 +1749,7 @@ fn forwardBatchFastCore(
                     @intCast(n_tiles_w2),
                     state.stream,
                 );
-                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
+                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @ptrCast(state.moe_scatter_scratch.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
                 profMark(state, P_MOE_DISPATCH, 1);
                 cuda.nc_moe_w1_w4a16(
                     @ptrCast(state.moe_latent_in.?),
@@ -2170,7 +2174,7 @@ fn gatherLastRow(state: *CoreState, final_hidden: [*]u16, last_chunk_rows: u32) 
     try cudaCheck(cuda.cudaStreamSynchronize(state.stream));
 }
 
-fn replayTokens(state: *CoreState, slot_id: u32, tokens_host: []const u32, count: u32, start_pos: u32) CoreError!void {
+fn replayTokens(state: *CoreState, slot_id: u32, tokens_host: []const u32, count: u32, start_pos: u32, use_fast: bool) CoreError!void {
     if (count == 0) return;
     const s = &state.slots[slot_id];
     var descs: [1]config.GdpSlotDesc = .{.{ .row0 = 0, .rows = @intCast(count), .start_pos = @intCast(start_pos), .pad = 0, .conv_state = @ptrCast(s.conv_state), .ssm_state = @ptrCast(s.ssm_state) }};
@@ -2181,7 +2185,14 @@ fn replayTokens(state: *CoreState, slot_id: u32, tokens_host: []const u32, count
         row_slot_host[r] = slot_id;
         row_pos_host[r] = start_pos + r;
     }
-    try forwardBatchFast(state, count, 1, descs[0..1], row_slot_host[0..count], row_pos_host[0..count], tokens_host[0..count]);
+    if (use_fast) {
+        try forwardBatchFast(state, count, 1, descs[0..1], row_slot_host[0..count], row_pos_host[0..count], tokens_host[0..count]);
+    } else {
+        try uploadStepInputs(state, count, 1, descs[0..1], row_slot_host[0..count], row_pos_host[0..count], tokens_host[0..count]);
+        const long_ctx = anyLongRow(row_pos_host[0..count]);
+        const dsa_grid: u32 = if (state.capturing) dsaFixedGridBlocks(state) else computeDsaGrid(row_pos_host[0..count]);
+        try forwardBatchCore(state, count, 1, long_ctx, dsa_grid, false);
+    }
 }
 
 fn computeWeightsBytes() u64 {
@@ -2719,6 +2730,12 @@ fn slotCommitBatch(
             return failCore(state, abi.SF_ERR_INVALID_ARG, "commit exceeds max_seq_len");
         }
     }
+    var total_verify_rows: u32 = 0;
+    i = 0;
+    while (i < num_slots) : (i += 1) {
+        total_verify_rows += state.slots[ids[i]].pending_count;
+    }
+    const use_fast_replay = total_verify_rows > SMALL_M_VERIFY_MAX;
     i = 0;
     while (i < num_slots) : (i += 1) {
         const id = ids[i];
@@ -2727,7 +2744,7 @@ fn slotCommitBatch(
         const snap_len = s.snap_seq_len;
         slotRestoreSnapshotState(state, id) catch return failCore(state, abi.SF_ERR_BACKEND, "CUDA error restoring verify snapshot");
         if (accepted > 0) {
-            replayTokens(state, id, s.pending_tokens[0..@as(usize, accepted)], accepted, snap_len) catch {
+            replayTokens(state, id, s.pending_tokens[0..@as(usize, accepted)], accepted, snap_len, use_fast_replay) catch {
                 return failCore(state, abi.SF_ERR_BACKEND, "CUDA error replaying accepted tokens");
             };
         }
