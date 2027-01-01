@@ -5,6 +5,11 @@ static __device__ __forceinline__ float warp_sum16(float v) {
     for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
 }
+static __device__ __forceinline__ float warp_sum8(float v) {
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
 static __device__ __forceinline__ void bf16x8_to_f32(const bf16* p, float (&out)[8]) {
     uint4 raw = *reinterpret_cast<const uint4*>(p);
     uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -35,30 +40,40 @@ struct GdpSlotDesc {
 };
 
 static __device__ __forceinline__ void gdp_hh_issue_loads(
-    int t0, int nb, int tid, int head, int n_heads, int conv_dim,
+    int t0, int nb, int tid, int head, int n_heads, int conv_dim, int v_tile,
     const bf16* qkv_conv, const float* scalars, int d_row0,
     bf16* sKbuf, bf16* sVbuf, bf16* sQbuf, float* sScbuf)
 {
     constexpr int K_DIM = 128, V_DIM = 64, H_STEPS = 3;
+    constexpr int K_CHUNKS = H_STEPS * K_DIM / 8;
+    constexpr int V_TILE = 32;
+    constexpr int V_CHUNKS = H_STEPS * V_TILE / 8;
+    constexpr int Q_CHUNKS = K_DIM / 8;
+    constexpr int SC_CHUNKS = 8;
+    constexpr int PER_ROW = K_CHUNKS + V_CHUNKS + Q_CHUNKS + SC_CHUNKS;
     int q_off = 0;
     int k_off = n_heads * K_DIM;
     int v_off = n_heads * (K_DIM + H_STEPS * K_DIM);
-    int total_tasks = nb * 96;
+    int total_tasks = nb * PER_ROW;
     for (int task = tid; task < total_tasks; task += blockDim.x) {
-        int b = task / 96;
-        int local = task % 96;
+        int b = task / PER_ROW;
+        int local = task % PER_ROW;
         int row = d_row0 + t0 + b;
         const bf16* tok_qkv = qkv_conv + (size_t)row * conv_dim;
-        if (local < H_STEPS * K_DIM / 8) {
+        if (local < K_CHUNKS) {
             cp_async16(sKbuf + b * (H_STEPS * K_DIM) + local * 8, tok_qkv + k_off + head * H_STEPS * K_DIM + local * 8);
-        } else if (local < H_STEPS * K_DIM / 8 + H_STEPS * V_DIM / 8) {
-            int idx = local - H_STEPS * K_DIM / 8;
-            cp_async16(sVbuf + b * (H_STEPS * V_DIM) + idx * 8, tok_qkv + v_off + head * H_STEPS * V_DIM + idx * 8);
-        } else if (local < H_STEPS * K_DIM / 8 + H_STEPS * V_DIM / 8 + K_DIM / 8) {
-            int idx = local - (H_STEPS * K_DIM / 8 + H_STEPS * V_DIM / 8);
+        } else if (local < K_CHUNKS + V_CHUNKS) {
+            int idx = local - K_CHUNKS;
+            int r = idx >> 2;
+            int c = idx & 3;
+            int v_off_local = v_tile * V_TILE + c * 8;
+            cp_async16(sVbuf + b * (H_STEPS * V_DIM) + r * V_DIM + v_off_local,
+                       tok_qkv + v_off + head * H_STEPS * V_DIM + r * V_DIM + v_off_local);
+        } else if (local < K_CHUNKS + V_CHUNKS + Q_CHUNKS) {
+            int idx = local - (K_CHUNKS + V_CHUNKS);
             cp_async16(sQbuf + b * K_DIM + idx * 8, tok_qkv + q_off + head * K_DIM + idx * 8);
         } else {
-            int idx = local - (H_STEPS * K_DIM / 8 + H_STEPS * V_DIM / 8 + K_DIM / 8);
+            int idx = local - (K_CHUNKS + V_CHUNKS + Q_CHUNKS);
             cp_async4(sScbuf + b * 8 + idx, scalars + ((size_t)row * n_heads + head) * 8 + idx);
         }
     }
@@ -82,20 +97,24 @@ __global__ void gdp_householder3_fast_kernel(
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    int half = lane >> 4;
-    int lane16 = lane & 15;
-    int v = v_tile * 16 + warp * 2 + half;
-    int k_base = lane16 * 8;
+    int group = lane >> 3;
+    int lane8 = lane & 7;
+    int v = v_tile * 32 + warp * 4 + group;
+    int k_base = lane8 * 16;
     const GdpSlotDesc d = descs[slot];
     int conv_dim = n_heads * (K_DIM + H_STEPS * K_DIM + H_STEPS * V_DIM);
     float* ssm = static_cast<float*>(d.ssm_state) + (size_t)gdp_idx * n_heads * V_DIM * K_DIM;
     float* p = ssm + ((size_t)head * V_DIM + v) * K_DIM + k_base;
-    float4 st0 = *reinterpret_cast<float4*>(p);
-    float4 st1 = *reinterpret_cast<float4*>(p + 4);
+    float st[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 v4 = *reinterpret_cast<float4*>(p + i * 4);
+        st[i * 4 + 0] = v4.x; st[i * 4 + 1] = v4.y; st[i * 4 + 2] = v4.z; st[i * 4 + 3] = v4.w;
+    }
     int num_batches = (d.rows + BATCH - 1) / BATCH;
     if (num_batches <= 0) return;
     int nb0 = min(BATCH, d.rows);
-    gdp_hh_issue_loads(0, nb0, tid, head, n_heads, conv_dim, qkv_conv, scalars, d.row0,
+    gdp_hh_issue_loads(0, nb0, tid, head, n_heads, conv_dim, v_tile, qkv_conv, scalars, d.row0,
                        &sK[0][0][0], &sV[0][0][0], &sQ[0][0][0], &sSc[0][0][0]);
     for (int bi = 0; bi < num_batches; ++bi) {
         int cur = bi & 1;
@@ -106,7 +125,7 @@ __global__ void gdp_householder3_fast_kernel(
         if (has_next) {
             int nt0 = (bi + 1) * BATCH;
             int nnb = min(BATCH, d.rows - nt0);
-            gdp_hh_issue_loads(nt0, nnb, tid, head, n_heads, conv_dim, qkv_conv, scalars, d.row0,
+            gdp_hh_issue_loads(nt0, nnb, tid, head, n_heads, conv_dim, v_tile, qkv_conv, scalars, d.row0,
                                &sK[next][0][0], &sV[next][0][0], &sQ[next][0][0], &sSc[next][0][0]);
             cp_wait<1>();
         } else {
@@ -115,46 +134,51 @@ __global__ void gdp_householder3_fast_kernel(
         __syncthreads();
         for (int b = 0; b < nb; ++b) {
             float g_exp = sSc[cur][b][0];
-            st0.x *= g_exp; st0.y *= g_exp; st0.z *= g_exp; st0.w *= g_exp;
-            st1.x *= g_exp; st1.y *= g_exp; st1.z *= g_exp; st1.w *= g_exp;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) st[i] *= g_exp;
             #pragma unroll
             for (int r = 0; r < H_STEPS; ++r) {
-                float kf[8];
-                bf16x8_to_f32(&sK[cur][b][r * K_DIM + k_base], kf);
+                float kf[16];
+                bf16x8_to_f32(&sK[cur][b][r * K_DIM + k_base], *reinterpret_cast<float (*)[8]>(&kf[0]));
+                bf16x8_to_f32(&sK[cur][b][r * K_DIM + k_base + 8], *reinterpret_cast<float (*)[8]>(&kf[8]));
                 float kinv = sSc[cur][b][1 + r];
                 float beta_r = sSc[cur][b][4 + r];
                 float tv = bf2f(sV[cur][b][r * V_DIM + v]);
-                float dot = fmaf(st0.x, kf[0], fmaf(st0.y, kf[1], fmaf(st0.z, kf[2], fmaf(st0.w, kf[3],
-                            fmaf(st1.x, kf[4], fmaf(st1.y, kf[5], fmaf(st1.z, kf[6], st1.w * kf[7])))))));
-                float pred = warp_sum16(dot) * kinv;
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) dot = fmaf(st[i], kf[i], dot);
+                float pred = warp_sum8(dot) * kinv;
                 float dlt = beta_r * (tv - pred) * kinv;
-                st0.x = fmaf(dlt, kf[0], st0.x); st0.y = fmaf(dlt, kf[1], st0.y);
-                st0.z = fmaf(dlt, kf[2], st0.z); st0.w = fmaf(dlt, kf[3], st0.w);
-                st1.x = fmaf(dlt, kf[4], st1.x); st1.y = fmaf(dlt, kf[5], st1.y);
-                st1.z = fmaf(dlt, kf[6], st1.z); st1.w = fmaf(dlt, kf[7], st1.w);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) st[i] = fmaf(dlt, kf[i], st[i]);
             }
-            float qf[8];
-            bf16x8_to_f32(&sQ[cur][b][k_base], qf);
+            float qf[16];
+            bf16x8_to_f32(&sQ[cur][b][k_base], *reinterpret_cast<float (*)[8]>(&qf[0]));
+            bf16x8_to_f32(&sQ[cur][b][k_base + 8], *reinterpret_cast<float (*)[8]>(&qf[8]));
             float qinv = sSc[cur][b][7];
-            float odot = fmaf(st0.x, qf[0], fmaf(st0.y, qf[1], fmaf(st0.z, qf[2], fmaf(st0.w, qf[3],
-                         fmaf(st1.x, qf[4], fmaf(st1.y, qf[5], fmaf(st1.z, qf[6], st1.w * qf[7])))))));
-            float o = warp_sum16(odot) * qinv;
-            if (lane16 == 0) {
+            float odot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) odot = fmaf(st[i], qf[i], odot);
+            float o = warp_sum8(odot) * qinv;
+            if (lane8 == 0) {
                 bf16* o_row = out + (size_t)(d.row0 + t0 + b) * (n_heads * V_DIM) + head * V_DIM;
                 o_row[v] = f2bf(o);
             }
         }
         __syncthreads();
     }
-    *reinterpret_cast<float4*>(p) = st0;
-    *reinterpret_cast<float4*>(p + 4) = st1;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 v4 = make_float4(st[i * 4 + 0], st[i * 4 + 1], st[i * 4 + 2], st[i * 4 + 3]);
+        *reinterpret_cast<float4*>(p + i * 4) = v4;
+    }
 }
 
 extern "C" void nc_gdp_householder3_fast(
     const void* qkv_conv, const void* scalars, const void* descs,
     int num_slots, int gdp_idx, void* out, int n_heads, void* stream)
 {
-    dim3 grid(n_heads, 4, num_slots);
+    dim3 grid(n_heads, 2, num_slots);
     gdp_householder3_fast_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const bf16*>(qkv_conv), static_cast<const float*>(scalars),
         static_cast<const GdpSlotDesc*>(descs), num_slots, gdp_idx,

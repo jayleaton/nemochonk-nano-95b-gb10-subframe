@@ -55,8 +55,8 @@ pub const IDX_ROW_BYTES: u32 = 132;
 pub const NUM_SMQA_LAYERS: u32 = N_SMQA; // trunk only (MTP not loaded in Phase 1)
 
 pub const MAX_SLOTS: u32 = 16;
-pub const MAX_CHUNK_ROWS: u32 = 8192;
-pub const MAX_ROWS: u32 = 8448;
+pub const MAX_CHUNK_ROWS: u32 = 32768;
+pub const MAX_ROWS: u32 = 33024;
 pub const MAX_SLOW_ROWS: u32 = 64;
 pub const MAX_MOE_ASSIGN: u32 = MAX_CHUNK_ROWS * MOE_TOPK;
 pub const MAX_DSA_BATCH_ROWS: u32 = 512;
