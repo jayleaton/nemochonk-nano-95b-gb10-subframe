@@ -125,6 +125,7 @@ const CoreState = struct {
     moe_group_slot: ?[*]u32 = null,
     moe_group_weight: ?[*]f32 = null,
     moe_assign_out: ?[*]f32 = null,
+    moe_assign_bf16: ?[*]u16 = null,
     shared_inter: ?[*]u16 = null,
     dense_inter: ?[*]u16 = null,
     logits_dev: ?[*]f32 = null,
@@ -144,6 +145,17 @@ const CoreState = struct {
     out_top_ids_dev: ?[*]u32 = null,
     out_top_logits_dev: ?[*]f32 = null,
     out_lse_dev: ?[*]f32 = null,
+    lt_handle: ?*anyopaque = null,
+    act_fp8: ?[*]u8 = null,
+    act_scale: ?[*]u8 = null,
+    moe_inter_fp8: ?[*]u8 = null,
+    moe_inter_scale: ?[*]u8 = null,
+    moe_quant_latent: ?[*]u8 = null,
+    moe_quant_latent_scale: ?[*]u8 = null,
+    gdp_scalars: ?[*]f32 = null,
+    moe_tile_offsets: ?[*]u32 = null,
+    moe_tile_offsets2: ?[*]u32 = null,
+    moe_counter: ?[*]u32 = null,
 };
 
 fn allocScratchTyped(state: *CoreState, comptime T: type, bytes: usize) CoreError!?[*]T {
@@ -179,13 +191,13 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.idx_q_fp8 = try allocScratchTyped(state, u8, @as(usize, T) * config.DSA_Q_DIM);
     state.idx_weights = try allocScratchTyped(state, f32, @as(usize, T) * config.DSA_HEADS * 4);
     state.idx_topk = try allocScratchTyped(state, i32, @as(usize, T) * config.DSA_TOPK * 4);
-    state.idx_scores_dev = try allocScratchTyped(state, f32, @as(usize, config.DSA_SUBROWS) * state.max_seq_len * 4);
+    state.idx_scores_dev = try allocScratchTyped(state, f32, @as(usize, config.MAX_DSA_BATCH_ROWS) * state.max_seq_len * 4);
     state.moe_router_logits = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_EXPERTS * 4);
     state.moe_topk_ids = try allocScratchTyped(state, i32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_topk_weights = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_latent_in = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
-    state.moe_inter = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_TOPK * config.MOE_EXPERT_HIDDEN * 2);
-    state.moe_accum_f32 = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_LATENT_DIM * 4);
+    state.moe_inter = try allocScratchTyped(state, u16, @as(usize, config.MAX_SLOW_ROWS) * config.MOE_TOPK * config.MOE_EXPERT_HIDDEN * 2);
+    state.moe_accum_f32 = try allocScratchTyped(state, f32, @as(usize, config.MAX_SLOW_ROWS) * config.MOE_LATENT_DIM * 4);
     state.moe_latent_o = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
     state.moe_latent_n = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_LATENT_DIM * 2);
     state.moe_group_counts = try allocScratchTyped(state, u32, config.MOE_EXPERTS * 4);
@@ -195,6 +207,7 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_group_slot = try allocScratchTyped(state, u32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_group_weight = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * 4);
     state.moe_assign_out = try allocScratchTyped(state, f32, @as(usize, T) * config.MOE_TOPK * config.MOE_LATENT_DIM * 4);
+    state.moe_assign_bf16 = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_TOPK * config.MOE_LATENT_DIM * 2);
     state.shared_inter = try allocScratchTyped(state, u16, @as(usize, T) * config.MOE_SHARED_HIDDEN * 2);
     state.dense_inter = try allocScratchTyped(state, u16, @as(usize, T) * config.DENSE_HIDDEN * 2);
     state.logits_dev = try allocScratchTyped(state, f32, @as(usize, config.LOGIT_CHUNK_ROWS) * config.VOCAB_SIZE * 4);
@@ -209,11 +222,21 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.dsa_row_slot_dev = try allocScratchTyped(state, u32, @as(usize, config.DSA_SUBROWS) * 4);
     state.dsa_q_fp8_dev = try allocScratchTyped(state, u8, @as(usize, config.DSA_SUBROWS) * config.DSA_Q_DIM);
     state.dsa_weights_dev = try allocScratchTyped(state, f32, @as(usize, config.DSA_SUBROWS) * config.DSA_HEADS * 4);
-    state.dsa_topk_tmp_dev = try allocScratchTyped(state, i32, @as(usize, config.DSA_SUBROWS) * config.DSA_TOPK * 4);
+    state.dsa_topk_tmp_dev = try allocScratchTyped(state, i32, @as(usize, config.MAX_DSA_BATCH_ROWS) * config.DSA_TOPK * 4);
     state.out_tokens_dev = try allocScratchTyped(state, u32, @as(usize, T) * 4);
     state.out_top_ids_dev = try allocScratchTyped(state, u32, @as(usize, config.LOGIT_CHUNK_ROWS) * config.MAX_TOPK * 4);
     state.out_top_logits_dev = try allocScratchTyped(state, f32, @as(usize, config.LOGIT_CHUNK_ROWS) * config.MAX_TOPK * 4);
     state.out_lse_dev = try allocScratchTyped(state, f32, @as(usize, config.LOGIT_CHUNK_ROWS) * 4);
+    state.act_fp8 = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.DENSE_HIDDEN);
+    state.act_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.DENSE_HIDDEN / 32));
+    state.moe_inter_fp8 = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * config.MOE_EXPERT_HIDDEN);
+    state.moe_inter_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * (config.MOE_EXPERT_HIDDEN / 32));
+    state.moe_quant_latent = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.MOE_LATENT_DIM);
+    state.moe_quant_latent_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.MOE_LATENT_DIM / 32));
+    state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 8 * 4);
+    state.moe_tile_offsets = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
+    state.moe_tile_offsets2 = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
+    state.moe_counter = try allocScratchTyped(state, u32, 8);
 }
 
 fn slotAllocBuffers(state: *CoreState, slot_id: u32) CoreError!void {
@@ -384,6 +407,647 @@ fn runDsaLongRows(
     }
 }
 
+fn roundUp(x: u32, m: u32) u32 {
+    return ((x + m - 1) / m) * m;
+}
+
+fn ltCheck(rc: c_int) CoreError!void {
+    if (rc != 0) return error.Cuda;
+}
+
+fn quantizeAct(state: *CoreState, src: ?[*]u16, rows_valid: u32, rows_pad: u32, K: u32) void {
+    cuda.nc_quantize_bf16_to_mxfp8_swz(
+        @ptrCast(src.?),
+        null,
+        @ptrCast(state.act_fp8.?),
+        @ptrCast(state.act_scale.?),
+        @intCast(rows_valid),
+        @intCast(rows_pad),
+        @intCast(K),
+        state.stream,
+    );
+}
+
+fn runDsaLongRowsFast(
+    state: *CoreState,
+    total_rows: u32,
+    row_pos_host: []const u32,
+    slot_id: u32,
+    layer_idx: u32,
+    chunk_pos: u32,
+) CoreError!void {
+    var first_long: u32 = total_rows;
+    var r: u32 = 0;
+    while (r < total_rows) : (r += 1) {
+        if (row_pos_host[r] + 1 > config.DSA_TOPK) {
+            first_long = r;
+            break;
+        }
+    }
+    if (first_long >= total_rows) return;
+    const idx_base = state.slots[slot_id].idx_base orelse return error.Invalid;
+    var batch_start: u32 = first_long;
+    while (batch_start < total_rows) {
+        const batch_rows: u32 = @min(config.MAX_DSA_BATCH_ROWS, total_rows - batch_start);
+        const batch_blocks: u32 = (batch_rows + 127) / 128;
+        const end_row: u32 = @min(batch_start + batch_blocks * 128, total_rows);
+        const max_pos_last: u32 = chunk_pos + end_row - 1;
+        const key_blocks: u32 = (max_pos_last + 64) / 64;
+        cuda.nc_dsa_score_tc(
+            @ptrCast(state.idx_q_fp8.?),
+            @ptrCast(state.idx_weights.?),
+            @ptrCast(idx_base),
+            @intCast(batch_start),
+            @intCast(total_rows),
+            @intCast(chunk_pos),
+            @intCast(state.max_seq_len),
+            @intCast(layer_idx),
+            @ptrCast(state.idx_scores_dev.?),
+            @intCast(state.max_seq_len),
+            @intCast(key_blocks),
+            @intCast(batch_blocks),
+            state.stream,
+        );
+        cuda.nc_select_topk_fp16(
+            @ptrCast(state.idx_scores_dev.?),
+            @intCast(state.max_seq_len),
+            @ptrCast(state.dsa_topk_tmp_dev.?),
+            @ptrCast(state.row_pos_dev.? + @as(usize, batch_start)),
+            @intCast(batch_rows),
+            @intCast(config.DSA_TOPK),
+            state.stream,
+        );
+        const dst = state.idx_topk.? + @as(usize, batch_start) * config.DSA_TOPK;
+        try cudaCheck(cuda.cudaMemcpyAsync(
+            @ptrCast(dst),
+            @ptrCast(state.dsa_topk_tmp_dev.?),
+            @as(usize, batch_rows) * config.DSA_TOPK * 4,
+            cuda.MEMCPY_DEVICE_TO_DEVICE,
+            state.stream,
+        ));
+        batch_start += batch_rows;
+    }
+}
+
+fn forwardBatchFast(
+    state: *CoreState,
+    total_rows: u32,
+    num_descs: u32,
+    descs_host: []const config.GdpSlotDesc,
+    row_slot_host: []const u32,
+    row_pos_host: []const u32,
+    tokens_host: []const u32,
+) CoreError!void {
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.d_tokens_dev.?), @ptrCast(tokens_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_slot_dev.?), @ptrCast(row_slot_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_pos_dev.?), @ptrCast(row_pos_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_descs_dev.?), @ptrCast(descs_host.ptr), @as(usize, num_descs) * @sizeOf(config.GdpSlotDesc), cuda.MEMCPY_HOST_TO_DEVICE));
+
+    var kv_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var idx_host: [MAX_SLOTS]?*anyopaque = std.mem.zeroes([MAX_SLOTS]?*anyopaque);
+    var si: u32 = 0;
+    while (si < state.max_slots) : (si += 1) {
+        kv_host[si] = @ptrCast(state.slots[si].kv_base);
+        idx_host[si] = @ptrCast(state.slots[si].idx_base);
+    }
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_kv_ptrs_dev.?), @ptrCast(&kv_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+    try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.slot_idx_ptrs_dev.?), @ptrCast(&idx_host), @as(usize, MAX_SLOTS) * @sizeOf(?*anyopaque), cuda.MEMCPY_HOST_TO_DEVICE));
+
+    cuda.nc_embed_wide_init(
+        @ptrCast(state.d_tokens_dev.?),
+        @ptrCast(state.weights.tok_embeddings.?),
+        @ptrCast(state.wide_streams.?),
+        @intCast(total_rows),
+        @intCast(config.DIM),
+        @intCast(config.NUM_RESIDUAL_STREAMS),
+        state.stream,
+    );
+
+    const blk0 = &state.weights.blocks[0];
+    cuda.nc_wide_read_rmsnorm(
+        @ptrCast(state.wide_streams.?),
+        @ptrCast(blk0.attn_read_logit.?),
+        @ptrCast(blk0.attn_norm.?),
+        @ptrCast(state.normed_a.?),
+        @intCast(total_rows),
+        @intCast(config.DIM),
+        @intCast(config.NUM_RESIDUAL_STREAMS),
+        config.NORM_EPS,
+        state.stream,
+    );
+    if (blk0.spec.ffn == .moe) {
+        cuda.nc_wide_read_rmsnorm(
+            @ptrCast(state.wide_streams.?),
+            @ptrCast(blk0.moe.shortcut_read_logit.?),
+            @ptrCast(blk0.moe.shortcut_norm.?),
+            @ptrCast(state.normed_b.?),
+            @intCast(total_rows),
+            @intCast(config.DIM),
+            @intCast(config.NUM_RESIDUAL_STREAMS),
+            config.NORM_EPS,
+            state.stream,
+        );
+    }
+
+    const M128: u32 = roundUp(total_rows, 128);
+    const M256: u32 = roundUp(total_rows, 256);
+    const lt = state.lt_handle orelse return error.Invalid;
+    const slot_id: u32 = row_slot_host[0];
+    const chunk_pos: u32 = row_pos_host[0];
+
+    var bi: u32 = 0;
+    while (bi < config.N_BLOCKS) : (bi += 1) {
+        const blk = &state.weights.blocks[bi];
+        const spec = blk.spec;
+        if (spec.mixer == .gdp) {
+            if (bi == 0) quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
+            try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                lt,
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(blk.gdp.wqkv_gate.data.?),
+                @ptrCast(blk.gdp.wqkv_gate.scale.?),
+                @ptrCast(state.gdp_qkv_gate.?),
+                @intCast(M128),
+                @intCast(config.GDP_QKVG_DIM),
+                @intCast(config.DIM),
+                state.stream,
+            ));
+            try ltCheck(cuda.nc_lt_bf16_bf16(
+                lt,
+                @ptrCast(state.normed_a.?),
+                @ptrCast(blk.gdp.w_decay_beta.data.?),
+                @ptrCast(state.gdp_dec_beta.?),
+                @intCast(M256),
+                @intCast(config.GDP_DB_DIM),
+                @intCast(config.DIM),
+                state.stream,
+            ));
+            cuda.nc_gdp_conv_precompute_fused_fast(
+                @ptrCast(state.gdp_qkv_gate.?),
+                @intCast(config.GDP_QKVG_DIM),
+                @ptrCast(blk.gdp.conv_weight.?),
+                @ptrCast(state.gdp_dec_beta.?),
+                @ptrCast(blk.gdp.A_log.?),
+                @ptrCast(blk.gdp.dt_bias.?),
+                @ptrCast(state.slot_descs_dev.?),
+                @intCast(num_descs),
+                @intCast(spec.gdp_idx),
+                @ptrCast(state.gdp_qkv_conv.?),
+                @intCast(config.GDP_CONV_DIM),
+                @ptrCast(state.gdp_scalars.?),
+                @intCast(config.GDP_HEADS),
+                config.GDP_DECAY_LOWER_BOUND,
+                @intCast(total_rows),
+                state.stream,
+            );
+            cuda.nc_gdp_householder3_fast(
+                @ptrCast(state.gdp_qkv_conv.?),
+                @ptrCast(state.gdp_scalars.?),
+                @ptrCast(state.slot_descs_dev.?),
+                @intCast(num_descs),
+                @intCast(spec.gdp_idx),
+                @ptrCast(state.gdp_attn_out.?),
+                @intCast(config.GDP_HEADS),
+                state.stream,
+            );
+            cuda.nc_gdp_gated_rmsnorm_quantize_fast(
+                @ptrCast(state.gdp_attn_out.?),
+                @ptrCast(state.gdp_qkv_gate.? + @as(usize, config.GDP_CONV_DIM)),
+                @intCast(config.GDP_QKVG_DIM),
+                @ptrCast(blk.gdp.o_norm.?),
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @intCast(total_rows),
+                @intCast(config.GDP_HEADS),
+                @intCast(config.GDP_V_HEAD_DIM),
+                config.NORM_EPS,
+                state.stream,
+            );
+            try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                lt,
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(blk.gdp.wo.data.?),
+                @ptrCast(blk.gdp.wo.scale.?),
+                @ptrCast(state.mixer_out.?),
+                @intCast(M128),
+                @intCast(config.DIM),
+                @intCast(config.GDP_OUT_DIM),
+                state.stream,
+            ));
+        } else {
+            cuda.nc_layernorm_quantize_fast(
+                @ptrCast(state.normed_a.?),
+                @ptrCast(blk.smqa.idx_q_norm_w.?),
+                @ptrCast(blk.smqa.idx_q_norm_b.?),
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @intCast(total_rows),
+                @intCast(config.DIM),
+                @intCast(config.DIM),
+                config.DSA_NORM_EPS,
+                state.stream,
+            );
+            try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                lt,
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(blk.smqa.idx_wq_b.data.?),
+                @ptrCast(blk.smqa.idx_wq_b.scale.?),
+                @ptrCast(state.idx_q_raw.?),
+                @intCast(M128),
+                @intCast(config.DSA_Q_DIM),
+                @intCast(config.DIM),
+                state.stream,
+            ));
+            try ltCheck(cuda.nc_lt_bf16_bf16(
+                lt,
+                @ptrCast(state.normed_a.?),
+                @ptrCast(blk.smqa.idx_wk_wproj.data.?),
+                @ptrCast(state.idx_kw_raw.?),
+                @intCast(M256),
+                @intCast(config.DSA_KW_DIM),
+                @intCast(config.DIM),
+                state.stream,
+            ));
+            cuda.nc_layernorm(
+                @ptrCast(state.idx_kw_raw.?),
+                @ptrCast(blk.smqa.idx_k_norm_w.?),
+                @ptrCast(blk.smqa.idx_k_norm_b.?),
+                @ptrCast(state.idx_k_norm.?),
+                @intCast(total_rows),
+                @intCast(config.DSA_HEAD_DIM),
+                @intCast(config.DSA_KW_DIM),
+                config.DSA_NORM_EPS,
+                state.stream,
+            );
+            if (bi == 0) quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
+            try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                lt,
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(blk.smqa.wqkv.data.?),
+                @ptrCast(blk.smqa.wqkv.scale.?),
+                @ptrCast(state.smqa_qkv.?),
+                @intCast(M128),
+                @intCast(config.SMQA_QKV_DIM),
+                @intCast(config.DIM),
+                state.stream,
+            ));
+            cuda.nc_dsa_indexer_prep_cache(
+                @ptrCast(state.idx_q_raw.?),
+                @ptrCast(state.idx_k_norm.?),
+                @ptrCast(state.idx_kw_raw.? + @as(usize, config.DSA_HEAD_DIM)),
+                @intCast(config.DSA_KW_DIM),
+                @ptrCast(state.idx_q_fp8.?),
+                @ptrCast(state.idx_weights.?),
+                @ptrCast(state.slot_idx_ptrs_dev.?),
+                @ptrCast(state.row_pos_dev.?),
+                @ptrCast(state.row_slot_dev.?),
+                @intCast(total_rows),
+                @intCast(state.max_seq_len),
+                @intCast(spec.smqa_idx),
+                @intCast(config.NUM_SMQA_LAYERS),
+                @intCast(config.DSA_HEADS),
+                state.stream,
+            );
+            try runDsaLongRowsFast(state, total_rows, row_pos_host, slot_id, @intCast(spec.smqa_idx), chunk_pos);
+            cuda.nc_sparse_mqa_write_kv(
+                @ptrCast(state.smqa_qkv.?),
+                @ptrCast(state.slot_kv_ptrs_dev.?),
+                @ptrCast(state.row_pos_dev.?),
+                @ptrCast(state.row_slot_dev.?),
+                @intCast(total_rows),
+                @intCast(state.max_seq_len),
+                @intCast(spec.smqa_idx),
+                @intCast(config.NUM_SMQA_LAYERS),
+                state.stream,
+            );
+            cuda.nc_sparse_mqa_tc_quant(
+                @ptrCast(state.smqa_qkv.?),
+                @ptrCast(state.slot_kv_ptrs_dev.?),
+                @ptrCast(state.idx_topk.?),
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(state.row_pos_dev.?),
+                @ptrCast(state.row_slot_dev.?),
+                @intCast(total_rows),
+                @intCast(state.max_seq_len),
+                @intCast(spec.smqa_idx),
+                @intCast(config.NUM_SMQA_LAYERS),
+                @intCast(config.SMQA_HEADS),
+                @intCast(config.DSA_TOPK),
+                state.stream,
+            );
+            try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                lt,
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                @ptrCast(blk.smqa.wo.data.?),
+                @ptrCast(blk.smqa.wo.scale.?),
+                @ptrCast(state.mixer_out.?),
+                @intCast(M128),
+                @intCast(config.DIM),
+                @intCast(config.SMQA_Q_DIM),
+                state.stream,
+            ));
+        }
+
+        const has_next = bi + 1 < config.N_BLOCKS;
+        const next_blk = if (has_next) &state.weights.blocks[bi + 1] else null;
+        const next_r1_logit: ?[*]u16 = if (has_next) next_blk.?.attn_read_logit else state.weights.wide_readout_logit;
+        const next_n1_w: ?[*]u16 = if (has_next) next_blk.?.attn_norm else state.weights.final_norm;
+        const next_o1: ?[*]u16 = if (has_next) state.normed_a else state.final_hidden;
+        const next_is_moe = has_next and next_blk.?.spec.ffn == .moe;
+        const next_r2_logit: ?[*]u16 = if (next_is_moe) next_blk.?.moe.shortcut_read_logit else null;
+        const next_n2_w: ?[*]u16 = if (next_is_moe) next_blk.?.moe.shortcut_norm else null;
+        const next_o2: ?[*]u16 = if (next_is_moe) state.normed_b else null;
+        const q1_fp8: ?*anyopaque = if (has_next) @ptrCast(state.act_fp8.?) else null;
+        const q1_scale: ?*anyopaque = if (has_next) @ptrCast(state.act_scale.?) else null;
+
+        if (spec.ffn == .none) {
+            cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                @ptrCast(state.wide_streams.?),
+                @ptrCast(state.mixer_out.?),
+                null,
+                @ptrCast(blk.attn_write_logit.?),
+                @ptrCast(blk.attn_retention_logit.?),
+                config.WIDE_MAX_FORGET,
+                optConst(next_r1_logit),
+                optConst(next_n1_w),
+                optMut(next_o1),
+                q1_fp8,
+                q1_scale,
+                1,
+                optConst(next_r2_logit),
+                optConst(next_n2_w),
+                optMut(next_o2),
+                1,
+                @intCast(total_rows),
+                @intCast(config.DIM),
+                @intCast(config.NUM_RESIDUAL_STREAMS),
+                config.NORM_EPS,
+                state.stream,
+            );
+        } else {
+            cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                @ptrCast(state.wide_streams.?),
+                @ptrCast(state.mixer_out.?),
+                null,
+                @ptrCast(blk.attn_write_logit.?),
+                @ptrCast(blk.attn_retention_logit.?),
+                config.WIDE_MAX_FORGET,
+                @ptrCast(blk.ffn_read_logit.?),
+                @ptrCast(blk.ffn_norm.?),
+                @ptrCast(state.normed_ffn.?),
+                @ptrCast(state.act_fp8.?),
+                @ptrCast(state.act_scale.?),
+                0,
+                null,
+                null,
+                null,
+                0,
+                @intCast(total_rows),
+                @intCast(config.DIM),
+                @intCast(config.NUM_RESIDUAL_STREAMS),
+                config.NORM_EPS,
+                state.stream,
+            );
+            if (spec.ffn == .dense) {
+                try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                    lt,
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @ptrCast(blk.dense.w1.data.?),
+                    @ptrCast(blk.dense.w1.scale.?),
+                    @ptrCast(state.dense_inter.?),
+                    @intCast(M128),
+                    @intCast(config.DENSE_HIDDEN),
+                    @intCast(config.DIM),
+                    state.stream,
+                ));
+                cuda.nc_clamped_relu2_quantize_mxfp8_swz(
+                    @ptrCast(state.dense_inter.?),
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @intCast(total_rows),
+                    @intCast(M128),
+                    @intCast(config.DENSE_HIDDEN),
+                    config.CLAMP_SCALE,
+                    state.stream,
+                );
+                try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                    lt,
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @ptrCast(blk.dense.w2.data.?),
+                    @ptrCast(blk.dense.w2.scale.?),
+                    @ptrCast(state.shared_out.?),
+                    @intCast(M128),
+                    @intCast(config.DIM),
+                    @intCast(config.DENSE_HIDDEN),
+                    state.stream,
+                ));
+                cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                    @ptrCast(state.wide_streams.?),
+                    @ptrCast(state.shared_out.?),
+                    null,
+                    @ptrCast(blk.ffn_write_logit.?),
+                    @ptrCast(blk.ffn_retention_logit.?),
+                    config.WIDE_MAX_FORGET,
+                    optConst(next_r1_logit),
+                    optConst(next_n1_w),
+                    optMut(next_o1),
+                    q1_fp8,
+                    q1_scale,
+                    1,
+                    optConst(next_r2_logit),
+                    optConst(next_n2_w),
+                    optMut(next_o2),
+                    1,
+                    @intCast(total_rows),
+                    @intCast(config.DIM),
+                    @intCast(config.NUM_RESIDUAL_STREAMS),
+                    config.NORM_EPS,
+                    state.stream,
+                );
+            } else {
+                try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                    lt,
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @ptrCast(blk.moe.shared_w1.data.?),
+                    @ptrCast(blk.moe.shared_w1.scale.?),
+                    @ptrCast(state.shared_inter.?),
+                    @intCast(M128),
+                    @intCast(config.MOE_SHARED_HIDDEN),
+                    @intCast(config.DIM),
+                    state.stream,
+                ));
+                cuda.nc_clamped_relu2_quantize_mxfp8_swz(
+                    @ptrCast(state.shared_inter.?),
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @intCast(total_rows),
+                    @intCast(M128),
+                    @intCast(config.MOE_SHARED_HIDDEN),
+                    config.CLAMP_SCALE,
+                    state.stream,
+                );
+                try ltCheck(cuda.nc_lt_mxfp8_bf16(
+                    lt,
+                    @ptrCast(state.act_fp8.?),
+                    @ptrCast(state.act_scale.?),
+                    @ptrCast(blk.moe.shared_w2.data.?),
+                    @ptrCast(blk.moe.shared_w2.scale.?),
+                    @ptrCast(state.shared_out.?),
+                    @intCast(M128),
+                    @intCast(config.DIM),
+                    @intCast(config.MOE_SHARED_HIDDEN),
+                    state.stream,
+                ));
+                try ltCheck(cuda.nc_lt_bf16_f32(
+                    lt,
+                    @ptrCast(state.normed_b.?),
+                    @ptrCast(blk.moe.gate_weight.data.?),
+                    @ptrCast(state.moe_router_logits.?),
+                    @intCast(M256),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.DIM),
+                    state.stream,
+                ));
+                cuda.nc_sigmoid_bias_topk_fast(
+                    @ptrCast(state.moe_router_logits.?),
+                    @ptrCast(blk.moe.router_biases.?),
+                    @ptrCast(state.moe_topk_ids.?),
+                    @ptrCast(state.moe_topk_weights.?),
+                    @intCast(total_rows),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_TOPK),
+                    config.MOE_ROUTED_SCALE,
+                    0,
+                    state.stream,
+                );
+                try ltCheck(cuda.nc_lt_bf16_bf16(
+                    lt,
+                    @ptrCast(state.normed_b.?),
+                    @ptrCast(blk.moe.routed_down.data.?),
+                    @ptrCast(state.moe_latent_in.?),
+                    @intCast(M256),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.DIM),
+                    state.stream,
+                ));
+                const total_assign: u32 = total_rows * config.MOE_TOPK;
+                const n_tiles_w1: u32 = (config.MOE_EXPERT_HIDDEN + 127) / 128;
+                const n_tiles_w2: u32 = (config.MOE_LATENT_DIM + 127) / 128;
+                cuda.nc_moe_count_prefix_worklist(
+                    @ptrCast(state.moe_topk_ids.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(state.moe_group_cursor.?),
+                    @ptrCast(state.moe_tile_offsets.?),
+                    @ptrCast(state.moe_tile_offsets2.?),
+                    @ptrCast(state.moe_counter.?),
+                    @intCast(total_assign),
+                    @intCast(config.MOE_EXPERTS),
+                    96,
+                    @intCast(n_tiles_w1),
+                    @intCast(n_tiles_w2),
+                    state.stream,
+                );
+                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
+                cuda.nc_quantize_bf16_to_mxfp4(
+                    @ptrCast(state.moe_latent_in.?),
+                    @ptrCast(state.moe_quant_latent.?),
+                    @ptrCast(state.moe_quant_latent_scale.?),
+                    @intCast(total_rows),
+                    @intCast(config.MOE_LATENT_DIM),
+                    state.stream,
+                );
+                cuda.nc_moe_w1_fp4(
+                    @ptrCast(state.moe_quant_latent.?),
+                    @ptrCast(state.moe_quant_latent_scale.?),
+                    @ptrCast(state.moe_group_token.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(blk.moe.experts.w1_data.?),
+                    @ptrCast(blk.moe.experts.w1_scale.?),
+                    @ptrCast(state.moe_inter_fp8.?),
+                    @ptrCast(state.moe_inter_scale.?),
+                    @ptrCast(state.moe_tile_offsets.?),
+                    @ptrCast(state.moe_counter.?),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(n_tiles_w1),
+                    config.CLAMP_SCALE,
+                    state.stream,
+                );
+                cuda.nc_moe_w2_fp4(
+                    @ptrCast(state.moe_inter_fp8.?),
+                    @ptrCast(state.moe_inter_scale.?),
+                    @ptrCast(blk.moe.experts.w2_data.?),
+                    @ptrCast(blk.moe.experts.w2_scale.?),
+                    @ptrCast(state.moe_group_weight.?),
+                    @ptrCast(state.moe_group_slot.?),
+                    @ptrCast(state.moe_group_offsets.?),
+                    @ptrCast(state.moe_assign_bf16.?),
+                    @ptrCast(state.moe_tile_offsets2.?),
+                    @ptrCast(state.moe_counter.? + 1),
+                    @intCast(config.MOE_EXPERTS),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.MOE_EXPERT_HIDDEN),
+                    @intCast(n_tiles_w2),
+                    state.stream,
+                );
+                cuda.nc_moe_reduce_rmsnorm_bf16(
+                    @ptrCast(state.moe_assign_bf16.?),
+                    @ptrCast(blk.moe.routed_norm.?),
+                    @ptrCast(state.moe_latent_n.?),
+                    @intCast(total_rows),
+                    @intCast(config.MOE_LATENT_DIM),
+                    @intCast(config.MOE_TOPK),
+                    config.NORM_EPS,
+                    state.stream,
+                );
+                try ltCheck(cuda.nc_lt_bf16_bf16(
+                    lt,
+                    @ptrCast(state.moe_latent_n.?),
+                    @ptrCast(blk.moe.routed_up.data.?),
+                    @ptrCast(state.routed_out.?),
+                    @intCast(M256),
+                    @intCast(config.DIM),
+                    @intCast(config.MOE_LATENT_DIM),
+                    state.stream,
+                ));
+                cuda.nc_wide_write_dual_read_rmsnorm_fused_fast(
+                    @ptrCast(state.wide_streams.?),
+                    @ptrCast(state.shared_out.?),
+                    @ptrCast(state.routed_out.?),
+                    @ptrCast(blk.ffn_write_logit.?),
+                    @ptrCast(blk.ffn_retention_logit.?),
+                    config.WIDE_MAX_FORGET,
+                    optConst(next_r1_logit),
+                    optConst(next_n1_w),
+                    optMut(next_o1),
+                    q1_fp8,
+                    q1_scale,
+                    1,
+                    optConst(next_r2_logit),
+                    optConst(next_n2_w),
+                    optMut(next_o2),
+                    1,
+                    @intCast(total_rows),
+                    @intCast(config.DIM),
+                    @intCast(config.NUM_RESIDUAL_STREAMS),
+                    config.NORM_EPS,
+                    state.stream,
+                );
+            }
+        }
+    }
+}
+
 fn forwardBatch(
     state: *CoreState,
     total_rows: u32,
@@ -393,6 +1057,9 @@ fn forwardBatch(
     row_pos_host: []const u32,
     tokens_host: []const u32,
 ) CoreError!void {
+    if (total_rows > config.MAX_SLOW_ROWS) {
+        return forwardBatchFast(state, total_rows, num_descs, descs_host, row_slot_host, row_pos_host, tokens_host);
+    }
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.d_tokens_dev.?), @ptrCast(tokens_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_slot_dev.?), @ptrCast(row_slot_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
     try cudaCheck(cuda.cudaMemcpy(@ptrCast(state.row_pos_dev.?), @ptrCast(row_pos_host.ptr), @as(usize, total_rows) * 4, cuda.MEMCPY_HOST_TO_DEVICE));
@@ -477,6 +1144,7 @@ fn forwardBatch(
                 @intCast(spec.gdp_idx),
                 @ptrCast(state.gdp_qkv_conv.?),
                 @intCast(config.GDP_CONV_DIM),
+                @intCast(total_rows),
                 state.stream,
             );
             cuda.nc_gdp_householder3_slots(
@@ -780,7 +1448,7 @@ fn forwardBatch(
                 const total_assign: u32 = total_rows * config.MOE_TOPK;
                 cuda.nc_moe_count(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_group_counts.?), @intCast(total_assign), @intCast(config.MOE_EXPERTS), state.stream);
                 cuda.nc_moe_prefix_sum(@ptrCast(state.moe_group_counts.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_cursor.?), @intCast(config.MOE_EXPERTS), state.stream);
-                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_offsets.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
+                cuda.nc_moe_scatter(@ptrCast(state.moe_topk_ids.?), @ptrCast(state.moe_topk_weights.?), @ptrCast(state.moe_group_cursor.?), @ptrCast(state.moe_group_token.?), @ptrCast(state.moe_group_slot.?), @ptrCast(state.moe_group_weight.?), @intCast(total_assign), @intCast(config.MOE_TOPK), @intCast(config.MOE_EXPERTS), state.stream);
                 cuda.nc_moe_w1_grouped(
                     @ptrCast(state.moe_latent_in.?),
                     @ptrCast(blk.moe.experts.w1_data.?),
@@ -1160,6 +1828,20 @@ fn coreLoadWeights(core: ?*abi.SfCore, params: ?*const abi.SfWeightLoadParams) c
             error.Invalid => failCore(state, abi.SF_ERR_INTERNAL, "invalid scratch allocation"),
         };
     };
+    state.lt_handle = cuda.nc_lt_create() orelse {
+        freeList(&state.scratch_allocs);
+        freeList(&state.allocs);
+        state.weights_loaded = false;
+        return failCore(state, abi.SF_ERR_BACKEND, "cuBLASLt init failed");
+    };
+    if (cuda.nc_lt_prewarm_all(state.lt_handle) != 0) {
+        cuda.nc_lt_destroy(state.lt_handle);
+        state.lt_handle = null;
+        freeList(&state.scratch_allocs);
+        freeList(&state.allocs);
+        state.weights_loaded = false;
+        return failCore(state, abi.SF_ERR_BACKEND, "cuBLASLt prewarm failed");
+    }
     if (cuda.cudaStreamSynchronize(state.stream) != 0) return failCore(state, abi.SF_ERR_BACKEND, "CUDA stream sync failed after load");
     return abi.SF_OK;
 }
@@ -1214,6 +1896,7 @@ fn coreDestroy(core: ?*abi.SfCore) callconv(.c) void {
             state.slots[i].active = false;
         }
     }
+    if (state.lt_handle != null) cuda.nc_lt_destroy(state.lt_handle);
     freeList(&state.scratch_allocs);
     freeList(&state.allocs);
     if (state.stream != null) _ = cuda.cudaStreamDestroy(state.stream);

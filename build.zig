@@ -3,9 +3,14 @@ const std = @import("std");
 const KERNELS = [_][]const u8{
     "quant",
     "gemm",
+    "gemm_lt",
     "norm",
     "smqa",
     "moe",
+    "moe_mma",
+    "attn_tc",
+    "dsa_tc",
+    "gdp_fast",
     "lm_head",
 };
 
@@ -47,6 +52,8 @@ pub fn build(b: *std.Build) void {
     mod.addLibraryPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
     mod.linkSystemLibrary("cudart", .{});
     mod.linkSystemLibrary("cuda", .{});
+    mod.linkSystemLibrary("cublasLt", .{});
+    mod.linkSystemLibrary("cublas", .{});
     mod.linkSystemLibrary("pthread", .{});
     mod.linkSystemLibrary("dl", .{});
     mod.linkSystemLibrary("m", .{});

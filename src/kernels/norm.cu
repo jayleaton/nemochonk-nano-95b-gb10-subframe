@@ -183,6 +183,7 @@ extern "C" void nc_wide_write_dual_read_rmsnorm(
         T, D, num_streams, eps);
 }
 
+// Vectorized fast-path variant (128 threads/block, uint4 loads/stores).
 __global__ void rmsnorm_kernel(
     const bf16* __restrict__ x, const bf16* __restrict__ weight, bf16* __restrict__ out,
     int T, int D, float eps)
@@ -302,32 +303,88 @@ __global__ void gdp_causal_conv1d_silu_slots_kernel(
     const GdpSlotDesc* __restrict__ descs, int num_slots, int gdp_idx,
     bf16* __restrict__ qkv_out, int conv_dim)
 {
+    constexpr int TILE_T = 16;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
-    const bf16* w = conv_w + static_cast<int64_t>(c) * 4;
-    float w0 = bf2f(w[0]), w1 = bf2f(w[1]), w2 = bf2f(w[2]), w3 = bf2f(w[3]);
     int slot = blockIdx.y;
     if (slot >= num_slots) return;
     const GdpSlotDesc d = descs[slot];
+    int t0 = blockIdx.z * TILE_T;
+    if (t0 >= d.rows) return;
+    int t_end = min(t0 + TILE_T, d.rows);
+    const bf16* w = conv_w + static_cast<int64_t>(c) * 4;
+    float w0 = bf2f(w[0]), w1 = bf2f(w[1]), w2 = bf2f(w[2]), w3 = bf2f(w[3]);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    if (t0 < 3) {
+        const bf16* st = static_cast<const bf16*>(d.conv_state) + static_cast<int64_t>(gdp_idx) * conv_dim * 3 + static_cast<int64_t>(c) * 3;
+        s0 = bf2f(st[0]); s1 = bf2f(st[1]); s2 = bf2f(st[2]);
+    }
+    for (int t = t0; t < t_end; ++t) {
+        int row = d.row0 + t;
+        float a3 = bf2f(qkv_in[static_cast<int64_t>(row) * in_row_stride + c]);
+        float a2, a1, a0;
+        if (t >= 3) {
+            a2 = bf2f(qkv_in[static_cast<int64_t>(row - 1) * in_row_stride + c]);
+            a1 = bf2f(qkv_in[static_cast<int64_t>(row - 2) * in_row_stride + c]);
+            a0 = bf2f(qkv_in[static_cast<int64_t>(row - 3) * in_row_stride + c]);
+        } else if (t == 0) {
+            a0 = s0; a1 = s1; a2 = s2;
+        } else if (t == 1) {
+            a0 = s1; a1 = s2; a2 = bf2f(qkv_in[static_cast<int64_t>(row - 1) * in_row_stride + c]);
+        } else {
+            a0 = s2;
+            a1 = bf2f(qkv_in[static_cast<int64_t>(row - 2) * in_row_stride + c]);
+            a2 = bf2f(qkv_in[static_cast<int64_t>(row - 1) * in_row_stride + c]);
+        }
+        float y = fmaf(a0, w0, fmaf(a1, w1, fmaf(a2, w2, a3 * w3)));
+        qkv_out[static_cast<int64_t>(row) * conv_dim + c] = f2bf(siluf(y));
+    }
+}
+
+__global__ void gdp_conv_state_update_kernel(
+    const bf16* __restrict__ qkv_in, int in_row_stride,
+    const GdpSlotDesc* __restrict__ descs, int num_slots, int gdp_idx,
+    int conv_dim)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    int slot = blockIdx.y;
+    if (slot >= num_slots) return;
+    const GdpSlotDesc d = descs[slot];
+    if (d.rows <= 0) return;
     bf16* st = static_cast<bf16*>(d.conv_state) + static_cast<int64_t>(gdp_idx) * conv_dim * 3 + static_cast<int64_t>(c) * 3;
     float s0 = bf2f(st[0]), s1 = bf2f(st[1]), s2 = bf2f(st[2]);
-    for (int t = 0; t < d.rows; ++t) {
-        float x = bf2f(qkv_in[static_cast<int64_t>(d.row0 + t) * in_row_stride + c]);
-        float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-        qkv_out[static_cast<int64_t>(d.row0 + t) * conv_dim + c] = f2bf(siluf(y));
-        s0 = s1; s1 = s2; s2 = x;
+    int row0 = d.row0;
+    int rows = d.rows;
+    if (rows >= 3) {
+        s0 = bf2f(qkv_in[static_cast<int64_t>(row0 + rows - 3) * in_row_stride + c]);
+        s1 = bf2f(qkv_in[static_cast<int64_t>(row0 + rows - 2) * in_row_stride + c]);
+        s2 = bf2f(qkv_in[static_cast<int64_t>(row0 + rows - 1) * in_row_stride + c]);
+    } else if (rows == 2) {
+        s0 = s2;
+        s1 = bf2f(qkv_in[static_cast<int64_t>(row0) * in_row_stride + c]);
+        s2 = bf2f(qkv_in[static_cast<int64_t>(row0 + 1) * in_row_stride + c]);
+    } else {
+        s0 = s1;
+        s1 = s2;
+        s2 = bf2f(qkv_in[static_cast<int64_t>(row0) * in_row_stride + c]);
     }
     st[0] = f2bf(s0); st[1] = f2bf(s1); st[2] = f2bf(s2);
 }
 
 extern "C" void nc_gdp_causal_conv1d_silu_slots(
     const void* qkv_in, int in_row_stride, const void* conv_w,
-    const void* descs, int num_slots, int gdp_idx, void* qkv_out, int conv_dim, void* stream)
+    const void* descs, int num_slots, int gdp_idx, void* qkv_out, int conv_dim, int max_rows, void* stream)
 {
-    dim3 grid((conv_dim + 255) / 256, num_slots);
-    gdp_causal_conv1d_silu_slots_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dim3 grid((conv_dim + 255) / 256, num_slots, (max_rows + 15) / 16);
+    gdp_causal_conv1d_silu_slots_kernel<<<grid, 256, 0, st>>>(
         static_cast<const bf16*>(qkv_in), in_row_stride, static_cast<const bf16*>(conv_w),
         static_cast<const GdpSlotDesc*>(descs), num_slots, gdp_idx, static_cast<bf16*>(qkv_out), conv_dim);
+    dim3 sgrid((conv_dim + 255) / 256, num_slots);
+    gdp_conv_state_update_kernel<<<sgrid, 256, 0, st>>>(
+        static_cast<const bf16*>(qkv_in), in_row_stride,
+        static_cast<const GdpSlotDesc*>(descs), num_slots, gdp_idx, conv_dim);
 }
 
 __global__ void gdp_householder3_slots_kernel(
@@ -422,3 +479,362 @@ extern "C" void nc_gdp_householder3_slots(
         static_cast<const GdpSlotDesc*>(descs), num_slots, gdp_idx, static_cast<bf16*>(out),
         n_heads, decay_lower_bound);
 }
+
+static __device__ __forceinline__ size_t sf_offset_norm(int outer, int inner, int inner_pad) {
+    size_t tile = static_cast<size_t>(outer / 128) * static_cast<size_t>(inner_pad / 4) + static_cast<size_t>(inner / 4);
+    return tile * 512u + static_cast<size_t>(outer % 32) * 16u + static_cast<size_t>((outer % 128) / 32) * 4u + static_cast<size_t>(inner % 4);
+}
+
+// Fused wide_write + dual read RMSNorm + optional MXFP8 swizzled quantization of out1.
+// If write_bf16_1 == 0, out1 bf16 is not written (only quantized fp8/scales).
+__global__ void wide_write_dual_read_rmsnorm_fused_fast_kernel(
+    bf16* __restrict__ wide_streams,
+    const bf16* __restrict__ update,
+    const bf16* __restrict__ extra_update,
+    const bf16* __restrict__ write_logit,
+    const bf16* __restrict__ retention_logit,
+    float max_forget,
+    const bf16* __restrict__ read1_logit,
+    const bf16* __restrict__ norm1_weight,
+    bf16* __restrict__ out1,
+    uint8_t* __restrict__ q1_fp8,
+    uint8_t* __restrict__ q1_scale,
+    int write_bf16_1,
+    const bf16* __restrict__ read2_logit,
+    const bf16* __restrict__ norm2_weight,
+    bf16* __restrict__ out2,
+    int write_bf16_2,
+    int T, int D, int num_streams, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float smem[8];
+    __shared__ float s_w[4];
+    __shared__ float s_ret[4];
+    __shared__ float s_r1[4];
+    __shared__ float s_r2[4];
+    __shared__ __align__(16) bf16 s_mix1[3072];
+    __shared__ __align__(16) bf16 s_mix2[3072];
+    if (threadIdx.x < num_streams) {
+        int s = threadIdx.x;
+        s_w[s] = sigmoidf(bf2f(write_logit[s])) * 2.0f;
+        s_ret[s] = 1.0f - max_forget * sigmoidf(-bf2f(retention_logit[s]));
+        s_r1[s] = bf2f(f2bf(sigmoidf(bf2f(read1_logit[s]))));
+        if (read2_logit != nullptr) s_r2[s] = bf2f(f2bf(sigmoidf(bf2f(read2_logit[s]))));
+    }
+    __syncthreads();
+    bf16* row = wide_streams + static_cast<int64_t>(t) * num_streams * D;
+    const bf16* upd = update + static_cast<int64_t>(t) * D;
+    const bf16* ext = (extra_update != nullptr) ? (extra_update + static_cast<int64_t>(t) * D) : nullptr;
+    bool do2 = (read2_logit != nullptr && out2 != nullptr);
+    bool doq1 = (q1_fp8 != nullptr);
+    float ss1 = 0.0f, ss2 = 0.0f;
+    int dvec = D / 8;
+    int nbk = D / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
+    int tid4 = threadIdx.x & 3;
+    for (int idx = threadIdx.x; idx < dvec; idx += blockDim.x) {
+        int d = idx * 8;
+        uint4 uv = *reinterpret_cast<const uint4*>(upd + d);
+        const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+        float uf[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(u2[j]);
+            uf[2 * j] = f.x;
+            uf[2 * j + 1] = f.y;
+        }
+        if (ext != nullptr) {
+            uint4 ev = *reinterpret_cast<const uint4*>(ext + d);
+            const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&ev);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(e2[j]);
+                uf[2 * j] += f.x;
+                uf[2 * j + 1] += f.y;
+            }
+        }
+        float m1[8], m2[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { m1[i] = 0.0f; m2[i] = 0.0f; }
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s < num_streams) {
+                bf16* sp = row + static_cast<int64_t>(s) * D + d;
+                uint4 xv = *reinterpret_cast<const uint4*>(sp);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                uint4 outv;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&outv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 xf = __bfloat1622float2(x2[j]);
+                    float x0 = fmaf(uf[2 * j], s_w[s], xf.x * s_ret[s]);
+                    float x1 = fmaf(uf[2 * j + 1], s_w[s], xf.y * s_ret[s]);
+                    __nv_bfloat162 xb = __floats2bfloat162_rn(x0, x1);
+                    o2[j] = xb;
+                    float2 xbf = __bfloat1622float2(xb);
+                    m1[2 * j] = fmaf(s_r1[s], xbf.x, m1[2 * j]);
+                    m1[2 * j + 1] = fmaf(s_r1[s], xbf.y, m1[2 * j + 1]);
+                    if (do2) {
+                        m2[2 * j] = fmaf(s_r2[s], xbf.x, m2[2 * j]);
+                        m2[2 * j + 1] = fmaf(s_r2[s], xbf.y, m2[2 * j + 1]);
+                    }
+                }
+                *reinterpret_cast<uint4*>(sp) = outv;
+            }
+        }
+        uint4 mix1v;
+        __nv_bfloat162* mix1_2 = reinterpret_cast<__nv_bfloat162*>(&mix1v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 b = __floats2bfloat162_rn(m1[2 * j], m1[2 * j + 1]);
+            mix1_2[j] = b;
+            float2 bf = __bfloat1622float2(b);
+            ss1 = fmaf(bf.x, bf.x, ss1);
+            ss1 = fmaf(bf.y, bf.y, ss1);
+        }
+        *reinterpret_cast<uint4*>(s_mix1 + d) = mix1v;
+        if (do2) {
+            uint4 mix2v;
+            __nv_bfloat162* mix2_2 = reinterpret_cast<__nv_bfloat162*>(&mix2v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                __nv_bfloat162 b = __floats2bfloat162_rn(m2[2 * j], m2[2 * j + 1]);
+                mix2_2[j] = b;
+                float2 bf = __bfloat1622float2(b);
+                ss2 = fmaf(bf.x, bf.x, ss2);
+                ss2 = fmaf(bf.y, bf.y, ss2);
+            }
+            *reinterpret_cast<uint4*>(s_mix2 + d) = mix2v;
+        }
+    }
+    float inv1 = rsqrtf(block_sum<128>(ss1, smem) / static_cast<float>(D) + eps);
+    bf16* dst1 = write_bf16_1 ? (out1 + static_cast<int64_t>(t) * D) : nullptr;
+    for (int idx = threadIdx.x; idx < dvec; idx += blockDim.x) {
+        int d = idx * 8;
+        uint4 mv = *reinterpret_cast<const uint4*>(s_mix1 + d);
+        uint4 wv = *reinterpret_cast<const uint4*>(norm1_weight + d);
+        const __nv_bfloat162* m2 = reinterpret_cast<const __nv_bfloat162*>(&mv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        uint4 outv;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&outv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 mf = __bfloat1622float2(m2[j]);
+            float2 wf = __bfloat1622float2(w2[j]);
+            o2[j] = __floats2bfloat162_rn(mf.x * inv1 * wf.x, mf.y * inv1 * wf.y);
+        }
+        if (write_bf16_1) *reinterpret_cast<uint4*>(dst1 + d) = outv;
+        if (doq1) {
+            const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&outv);
+            float vals[8];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(q2[j]);
+                vals[2 * j] = f.x;
+                vals[2 * j + 1] = f.y;
+                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            uint8_t e8m0 = float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+            float inv_scale = (e8m0 == 0) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(e8m0)) << 23);
+            uint8_t out_bytes[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float qf = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
+                out_bytes[i] = fp8_e4m3_bits(qf);
+            }
+            int b = idx >> 2;
+            int64_t base = static_cast<int64_t>(t) * D + b * 32 + tid4 * 8;
+            *reinterpret_cast<uint2*>(q1_fp8 + base) = *reinterpret_cast<const uint2*>(out_bytes);
+            if (tid4 == 0) q1_scale[sf_offset_norm(t, b, inner_pad)] = e8m0;
+        }
+    }
+    if (do2) {
+        float inv2 = rsqrtf(block_sum<128>(ss2, smem) / static_cast<float>(D) + eps);
+        bf16* dst2 = write_bf16_2 ? (out2 + static_cast<int64_t>(t) * D) : nullptr;
+        for (int idx = threadIdx.x; idx < dvec; idx += blockDim.x) {
+            int d = idx * 8;
+            uint4 mv = *reinterpret_cast<const uint4*>(s_mix2 + d);
+            uint4 wv = *reinterpret_cast<const uint4*>(norm2_weight + d);
+            const __nv_bfloat162* m2 = reinterpret_cast<const __nv_bfloat162*>(&mv);
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            uint4 outv;
+            __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&outv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 mf = __bfloat1622float2(m2[j]);
+                float2 wf = __bfloat1622float2(w2[j]);
+                o2[j] = __floats2bfloat162_rn(mf.x * inv2 * wf.x, mf.y * inv2 * wf.y);
+            }
+            if (write_bf16_2) *reinterpret_cast<uint4*>(dst2 + d) = outv;
+        }
+    }
+}
+
+extern "C" void nc_wide_write_dual_read_rmsnorm_fused_fast(
+    void* wide_streams, const void* update, const void* extra_update,
+    const void* write_logit, const void* retention_logit, float max_forget,
+    const void* read1_logit, const void* norm1_weight, void* out1,
+    void* q1_fp8, void* q1_scale, int write_bf16_1,
+    const void* read2_logit, const void* norm2_weight, void* out2, int write_bf16_2,
+    int T, int D, int num_streams, float eps, void* stream)
+{
+    wide_write_dual_read_rmsnorm_fused_fast_kernel<<<T, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<bf16*>(wide_streams), static_cast<const bf16*>(update),
+        static_cast<const bf16*>(extra_update), static_cast<const bf16*>(write_logit),
+        static_cast<const bf16*>(retention_logit), max_forget,
+        static_cast<const bf16*>(read1_logit), static_cast<const bf16*>(norm1_weight),
+        static_cast<bf16*>(out1), static_cast<uint8_t*>(q1_fp8), static_cast<uint8_t*>(q1_scale),
+        write_bf16_1, static_cast<const bf16*>(read2_logit), static_cast<const bf16*>(norm2_weight),
+        static_cast<bf16*>(out2), write_bf16_2,
+        T, D, num_streams, eps);
+}
+
+
+// Fused GDP gated RMSNorm + MXFP8 swizzled quantization (skips bf16 output write).
+// Preserves the exact norm reduction order of gdp_gated_rmsnorm_kernel.
+__global__ void gdp_gated_rmsnorm_quantize_fast_kernel(
+    const bf16* __restrict__ x, const bf16* __restrict__ gate, int gate_stride,
+    const bf16* __restrict__ weight, uint8_t* __restrict__ dst_fp8, uint8_t* __restrict__ dst_ue8m0,
+    int T, int n_heads, int head_dim, float eps)
+{
+    __shared__ __align__(16) bf16 s_out[8][64];
+    int total = T * n_heads;
+    int warp_global = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (warp_global >= total) return;
+    int t = warp_global / n_heads;
+    int h = warp_global % n_heads;
+    const bf16* xp = x + static_cast<int64_t>(t) * (n_heads * head_dim) + h * head_dim;
+    const bf16* gp = gate + static_cast<int64_t>(t) * gate_stride + h * head_dim;
+    const bf16* wp = weight + h * head_dim;
+    float z0 = 0.0f, z1 = 0.0f;
+    if (lane < head_dim) z0 = bf2f(xp[lane]) * siluf(bf2f(gp[lane]));
+    if (lane + 32 < head_dim) z1 = bf2f(xp[lane + 32]) * siluf(bf2f(gp[lane + 32]));
+    float ss = warp_sum(z0 * z0 + z1 * z1);
+    float inv = rsqrtf(ss / static_cast<float>(head_dim) + eps);
+    if (lane < head_dim) s_out[warp][lane] = f2bf(z0 * inv * bf2f(wp[lane]));
+    if (lane + 32 < head_dim) s_out[warp][lane + 32] = f2bf(z1 * inv * bf2f(wp[lane + 32]));
+    __syncwarp();
+    float vals[8];
+    float amax = 0.0f;
+    if (lane < 8) {
+        uint4 v = *reinterpret_cast<const uint4*>(&s_out[warp][lane * 8]);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(v2[j]);
+            vals[2 * j] = f.x;
+            vals[2 * j + 1] = f.y;
+            amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    if (lane < 8) {
+        uint8_t e8m0 = float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+        float inv_scale = (e8m0 == 0) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(e8m0)) << 23);
+        uint8_t out_bytes[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float qf = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
+            out_bytes[i] = fp8_e4m3_bits(qf);
+        }
+        int K = n_heads * head_dim;
+        int nbk = K / 32;
+        int inner_pad = ((nbk + 3) / 4) * 4;
+        int b = h * 2 + (lane >> 2);
+        int64_t base = static_cast<int64_t>(t) * K + b * 32 + (lane & 3) * 8;
+        *reinterpret_cast<uint2*>(dst_fp8 + base) = *reinterpret_cast<const uint2*>(out_bytes);
+        if ((lane & 3) == 0) dst_ue8m0[sf_offset_norm(t, b, inner_pad)] = e8m0;
+    }
+}
+
+extern "C" void nc_gdp_gated_rmsnorm_quantize_fast(
+    const void* x, const void* gate, int gate_stride, const void* weight,
+    void* dst_fp8, void* dst_ue8m0, int T, int n_heads, int head_dim, float eps, void* stream)
+{
+    int total = T * n_heads;
+    int grid = (total + 7) / 8;
+    gdp_gated_rmsnorm_quantize_fast_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(x), static_cast<const bf16*>(gate), gate_stride,
+        static_cast<const bf16*>(weight), static_cast<uint8_t*>(dst_fp8),
+        static_cast<uint8_t*>(dst_ue8m0), T, n_heads, head_dim, eps);
+}
+
+
+// Fused LayerNorm + MXFP8 swizzled quantization (skips bf16 output write).
+// Preserves the exact 256-thread reduction order of layernorm_kernel.
+__global__ void layernorm_quantize_fast_kernel(
+    const bf16* __restrict__ x, const bf16* __restrict__ weight, const bf16* __restrict__ bias,
+    uint8_t* __restrict__ dst_fp8, uint8_t* __restrict__ dst_ue8m0,
+    int T, int D, int in_stride, float eps)
+{
+    __shared__ float smem[8];
+    __shared__ __align__(16) bf16 s_out[3072];
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const bf16* xr = x + static_cast<int64_t>(t) * in_stride;
+    float sum = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sum += bf2f(xr[d]);
+    float mean = block_sum<256>(sum, smem) / static_cast<float>(D);
+    float var = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float diff = bf2f(xr[d]) - mean;
+        var += diff * diff;
+    }
+    float inv = rsqrtf(block_sum<256>(var, smem) / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float norm = (bf2f(xr[d]) - mean) * inv;
+        float w = bf2f(weight[d]);
+        float b = (bias != nullptr) ? bf2f(bias[d]) : 0.0f;
+        s_out[d] = f2bf(norm * w + b);
+    }
+    __syncthreads();
+    int nbk = D / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
+    if (threadIdx.x < nbk) {
+        int b = threadIdx.x;
+        const bf16* src = s_out + b * 32;
+        float vals[32];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; i += 8) {
+            uint4 v = *reinterpret_cast<const uint4*>(src + i);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(v2[j]);
+                vals[i + 2 * j] = f.x;
+                vals[i + 2 * j + 1] = f.y;
+                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        uint8_t e8m0 = float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+        float inv_scale = (e8m0 == 0) ? 0.0f : __uint_as_float((254u - static_cast<uint32_t>(e8m0)) << 23);
+        uint8_t out_bytes[32];
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float qf = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
+            out_bytes[i] = fp8_e4m3_bits(qf);
+        }
+        uint8_t* dst = dst_fp8 + static_cast<int64_t>(t) * D + b * 32;
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(out_bytes);
+        *reinterpret_cast<uint4*>(dst + 16) = *reinterpret_cast<const uint4*>(out_bytes + 16);
+        dst_ue8m0[sf_offset_norm(t, b, inner_pad)] = e8m0;
+    }
+}
+
+extern "C" void nc_layernorm_quantize_fast(
+    const void* x, const void* weight, const void* bias,
+    void* dst_fp8, void* dst_ue8m0, int T, int D, int in_stride, float eps, void* stream)
+{
+    layernorm_quantize_fast_kernel<<<T, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(x), static_cast<const bf16*>(weight), static_cast<const bf16*>(bias),
+        static_cast<uint8_t*>(dst_fp8), static_cast<uint8_t*>(dst_ue8m0), T, D, in_stride, eps);
+}
+

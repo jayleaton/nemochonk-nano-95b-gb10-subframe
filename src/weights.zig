@@ -100,11 +100,12 @@ fn loadLinearMxfp8(
             }
             const dst_data = out.data.? + @as(usize, pc.row_offset + r) * @as(usize, K);
             const dst_scale = out.scale.? + @as(usize, pc.row_offset + r) * @as(usize, nbk);
-            cuda.nc_quantize_bf16_to_mxfp8(
+            cuda.nc_quantize_bf16_to_mxfp8_swz(
                 staging_bf16,
                 if (use_ckpt_scales) staging_qscale else null,
                 @ptrCast(dst_data),
                 @ptrCast(dst_scale),
+                @intCast(nr),
                 @intCast(nr),
                 @intCast(K),
                 stream,
@@ -187,6 +188,7 @@ fn loadExperts(
     out: *config.MoeExperts,
     ffn_sub: u32,
     host_buf: []u8,
+    stream: cuda.Stream,
 ) LoadError!void {
     const E = config.MOE_EXPERTS;
     const H = config.MOE_EXPERT_HIDDEN;
@@ -203,6 +205,13 @@ fn loadExperts(
     out.w1_scale = @ptrCast(s1_ptr);
     out.w2_data = @ptrCast(w2_ptr);
     out.w2_scale = @ptrCast(s2_ptr);
+    var tmp_w1: ?*anyopaque = null;
+    var tmp_w2: ?*anyopaque = null;
+    if (cuda.cudaMalloc(&tmp_w1, w1_bytes) != 0 or tmp_w1 == null) return error.OutOfMemory;
+    if (cuda.cudaMalloc(&tmp_w2, w2_bytes) != 0 or tmp_w2 == null) {
+        _ = cuda.cudaFree(tmp_w1);
+        return error.OutOfMemory;
+    }
     const per_w1: u64 = @as(u64, H) * @as(u64, (L / 2));
     const per_s1: u64 = @as(u64, H) * @as(u64, (L / 32));
     const per_w2: u64 = @as(u64, L) * @as(u64, (H / 2));
@@ -212,14 +221,23 @@ fn loadExperts(
     while (e < E) : (e += 1) {
         const base_off: u64 = @as(u64, e);
         const n_w1 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w1.weight", .{ ffn_sub, e }) catch unreachable;
-        try copyTensorSlice(archive, n_w1, 0, w1_ptr, base_off * per_w1, per_w1, host_buf);
+        try copyTensorSlice(archive, n_w1, 0, tmp_w1, base_off * per_w1, per_w1, host_buf);
         const n_s1 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w1.weight_scale", .{ ffn_sub, e }) catch unreachable;
         try copyTensorSlice(archive, n_s1, 0, s1_ptr, base_off * per_s1, per_s1, host_buf);
         const n_w2 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w2.weight", .{ ffn_sub, e }) catch unreachable;
-        try copyTensorSlice(archive, n_w2, 0, w2_ptr, base_off * per_w2, per_w2, host_buf);
+        try copyTensorSlice(archive, n_w2, 0, tmp_w2, base_off * per_w2, per_w2, host_buf);
         const n_s2 = std.fmt.bufPrint(&name_buf, "layers.{d}.experts.{d}.w2.weight_scale", .{ ffn_sub, e }) catch unreachable;
         try copyTensorSlice(archive, n_s2, 0, s2_ptr, base_off * per_s2, per_s2, host_buf);
     }
+    cuda.nc_reorder_experts_tiled(tmp_w1, w1_ptr, @intCast(E), @intCast(H), @intCast(L), stream);
+    cuda.nc_reorder_experts_tiled(tmp_w2, w2_ptr, @intCast(E), @intCast(L), @intCast(H), stream);
+    if (cuda.cudaStreamSynchronize(stream) != 0) {
+        _ = cuda.cudaFree(tmp_w1);
+        _ = cuda.cudaFree(tmp_w2);
+        return error.Cuda;
+    }
+    _ = cuda.cudaFree(tmp_w1);
+    _ = cuda.cudaFree(tmp_w2);
 }
 
 const NameArena = struct {
@@ -419,7 +437,7 @@ pub fn loadAll(
                 const sw2s = arena.fmt("{s}.shared_experts.w2.qscale_weight", .{fpfx});
                 const sw2_pieces = [_]Piece{.{ .weight_name = sw2, .scale_name = sw2s, .row_offset = 0, .rows = config.DIM }};
                 try loadLinearMxfp8(&archive, allocs, &blk.moe.shared_w2, config.DIM, config.MOE_SHARED_HIDDEN, &sw2_pieces, true, host_buf, staging_bf16, staging_qscale, stream);
-                try loadExperts(&archive, allocs, &blk.moe.experts, ffn_lid, host_buf);
+                try loadExperts(&archive, allocs, &blk.moe.experts, ffn_lid, host_buf, stream);
             }
         }
         w.blocks[bi] = blk;

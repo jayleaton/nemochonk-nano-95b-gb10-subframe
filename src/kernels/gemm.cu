@@ -1,5 +1,10 @@
 #include "common.cuh"
 
+__device__ __forceinline__ size_t sf_offset(int outer, int inner, int inner_pad) {
+    size_t tile = static_cast<size_t>(outer / 128) * static_cast<size_t>(inner_pad / 4) + static_cast<size_t>(inner / 4);
+    return tile * 512u + static_cast<size_t>(outer % 32) * 16u + static_cast<size_t>((outer % 128) / 32) * 4u + static_cast<size_t>(inner % 4);
+}
+
 template <int MAX_M, bool F32_OUT>
 __global__ void gemv_mxfp8_kernel(
     const bf16* __restrict__ X,
@@ -16,10 +21,10 @@ __global__ void gemv_mxfp8_kernel(
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     const uint8_t* wrow = W_data + static_cast<int64_t>(n) * K;
-    const uint8_t* srow = W_scale + static_cast<int64_t>(n) * nbk;
     for (int bk = lane; bk < nbk; bk += 32) {
-        float sc = ue8m0_to_float(ld_cs_u8(srow + bk));
+        float sc = ue8m0_to_float(ld_cs_u8(W_scale + sf_offset(n, bk, inner_pad)));
         const uint4* wp = reinterpret_cast<const uint4*>(wrow + bk * 32);
         uint4 w0 = ld_cs_u4(wp);
         uint4 w1 = ld_cs_u4(wp + 1);
@@ -141,6 +146,7 @@ __global__ void gemm_mxfp8_kernel(
     int r0 = ty * 4;
     int c0 = tx * 4;
     int nbk = K / 32;
+    int inner_pad = ((nbk + 3) / 4) * 4;
     float acc[4][4];
     #pragma unroll
     for (int r = 0; r < 4; ++r)
@@ -157,7 +163,7 @@ __global__ void gemm_mxfp8_kernel(
             int gn = n0 + r;
             if (gn < N) {
                 uint8_t qb = W_data[static_cast<int64_t>(gn) * K + gk];
-                uint8_t sb = W_scale[static_cast<int64_t>(gn) * nbk + (k0 / 32)];
+                uint8_t sb = W_scale[sf_offset(gn, k0 / 32, inner_pad)];
                 sB[r][c] = fp8_e4m3_to_float(qb) * ue8m0_to_float(sb);
             } else {
                 sB[r][c] = 0.0f;
