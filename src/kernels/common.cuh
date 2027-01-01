@@ -52,13 +52,14 @@ __device__ __forceinline__ float ue8m0_to_float(uint8_t e) {
 }
 
 __device__ __forceinline__ uint8_t float_to_ue8m0_ceil(float scale) {
-    if (scale <= 0.0f) return 0;
     uint32_t bits = __float_as_uint(scale);
     uint32_t exp = (bits >> 23) & 0xFFu;
     uint32_t mant = bits & 0x7FFFFFu;
-    uint32_t round_up = (mant != 0 && (exp != 0 || mant > 0x400000u)) ? 1u : 0u;
+    uint32_t round_up = (mant != 0u) & ((exp != 0u) | (mant > 0x400000u));
     uint32_t e8m0 = exp + round_up;
-    return static_cast<uint8_t>(e8m0 > 254u ? 254u : e8m0);
+    e8m0 = e8m0 > 254u ? 254u : e8m0;
+    uint32_t pos = (scale > 0.0f) ? 0xFFFFFFFFu : 0u;
+    return static_cast<uint8_t>(e8m0 & pos);
 }
 
 // Upward power-of-two FP32 scale (matches UE8M0 semantics used by the model).

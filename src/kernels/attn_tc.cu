@@ -1,8 +1,9 @@
 #include "common.cuh"
 
 static __device__ __forceinline__ float inv_from_e8(uint8_t e8) {
-    if (e8 == 0) return 0.0f;
-    return __uint_as_float((254u - (uint32_t)e8) << 23);
+    uint32_t e = e8;
+    uint32_t bits = (e == 0u) ? 0u : ((254u - e) << 23);
+    return __uint_as_float(bits);
 }
 
 static __device__ __forceinline__ void mma_mxf8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint8_t sfa, uint8_t sfb) {
@@ -40,6 +41,20 @@ static __device__ __forceinline__ size_t sf_offset_attn(int outer, int inner, in
     size_t tile = static_cast<size_t>(outer / 128) * static_cast<size_t>(inner_pad / 4) + static_cast<size_t>(inner / 4);
     return tile * 512u + static_cast<size_t>(outer % 32) * 16u + static_cast<size_t>((outer % 128) / 32) * 4u + static_cast<size_t>(inner % 4);
 }
+static __device__ __forceinline__ int swz_block(int kb, int lane) {
+    return kb * 32 + ((lane + kb) & 31);
+}
+static __device__ __forceinline__ int swz_offset(int head, int k) {
+    int kb = k >> 5;
+    int kl = k & 31;
+    int tid4 = (kl & 15) >> 2;
+    int kh = kl >> 4;
+    int row_hi = head >> 3;
+    int groupID = head & 7;
+    int lane = groupID * 4 + tid4;
+    int chunk = row_hi + 2 * kh;
+    return swz_block(kb, lane) * 16 + chunk * 4 + (kl & 3);
+}
 
 template <bool QUANT>
 __global__ void sparse_mqa_tc_kernel(
@@ -49,11 +64,11 @@ __global__ void sparse_mqa_tc_kernel(
     const int* __restrict__ row_pos, const int* __restrict__ row_slot,
     int T, int max_seq_len, int layer, int num_layers, int n_heads, int topk)
 {
-    __shared__ __align__(16) uint8_t sQ[16][272];
+    __shared__ __align__(16) uint8_t sQ[4096];
     __shared__ __align__(16) uint8_t sK[64][272];
     __shared__ float sScores[16][64];
-    __shared__ __align__(16) uint8_t sP0[16][80];
-    __shared__ __align__(16) uint8_t sP1[16][80];
+    __shared__ __align__(16) uint8_t sP0[1024];
+    __shared__ __align__(16) uint8_t sP1[1024];
     __shared__ uint8_t sQScale[16][2];
     __shared__ uint8_t sKScale[64][2];
     __shared__ float sVScale[64][2];
@@ -93,10 +108,21 @@ __global__ void sparse_mqa_tc_kernel(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         uint8_t e8 = float_to_ue8m0_ceil(amax * (1.0f / 448.0f));
         float inv = inv_from_e8(e8);
+        int kb = half * 4 + lane4;
+        int groupID_q = head & 7;
+        int row_hi_q = head >> 3;
         #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            float q = fminf(fmaxf(vals[i] * inv, -448.0f), 448.0f);
-            sQ[head][half * 128 + lane4 * 32 + i] = fp8_e4m3_bits(q);
+        for (int g = 0; g < 8; ++g) {
+            int tid4 = g & 3;
+            int kh = g >> 2;
+            int lane_q = groupID_q * 4 + tid4;
+            int block = kb * 32 + ((lane_q + kb) & 31);
+            int off = block * 16 + (row_hi_q + 2 * kh) * 4;
+            uint32_t packed = (uint32_t)fp8_e4m3_bits(vals[g * 4 + 0] * inv)
+                            | ((uint32_t)fp8_e4m3_bits(vals[g * 4 + 1] * inv) << 8)
+                            | ((uint32_t)fp8_e4m3_bits(vals[g * 4 + 2] * inv) << 16)
+                            | ((uint32_t)fp8_e4m3_bits(vals[g * 4 + 3] * inv) << 24);
+            *reinterpret_cast<uint32_t*>(&sQ[off]) = packed;
         }
         if (lane4 == 0) sQScale[head][half] = e8;
     }
@@ -148,11 +174,9 @@ __global__ void sparse_mqa_tc_kernel(
             #pragma unroll
             for (int kb = 0; kb < 8; ++kb) {
                 uint32_t a[4];
-                int col_a = kb * 32 + tid4 * 4;
-                a[0] = *reinterpret_cast<const uint32_t*>(&sQ[groupID][col_a]);
-                a[1] = *reinterpret_cast<const uint32_t*>(&sQ[groupID + 8][col_a]);
-                a[2] = *reinterpret_cast<const uint32_t*>(&sQ[groupID][col_a + 16]);
-                a[3] = *reinterpret_cast<const uint32_t*>(&sQ[groupID + 8][col_a + 16]);
+                int blk = kb * 32 + ((lane + kb) & 31);
+                uint4 av = *reinterpret_cast<const uint4*>(sQ + blk * 16);
+                a[0] = av.x; a[1] = av.y; a[2] = av.z; a[3] = av.w;
                 uint32_t b[2];
                 b[0] = *reinterpret_cast<const uint32_t*>(&sK[key_col][kb * 32 + tid4 * 4]);
                 b[1] = *reinterpret_cast<const uint32_t*>(&sK[key_col][kb * 32 + tid4 * 4 + 16]);
@@ -181,16 +205,20 @@ __global__ void sparse_mqa_tc_kernel(
         }
         cp_commit();
 
+        int k0 = lane;
+        int k1 = lane + 32;
+        float vs00 = (k0 < nkeys) ? sVScale[k0][0] : 0.0f;
+        float vs01 = (k0 < nkeys) ? sVScale[k0][1] : 0.0f;
+        float vs10 = (k1 < nkeys) ? sVScale[k1][0] : 0.0f;
+        float vs11 = (k1 < nkeys) ? sVScale[k1][1] : 0.0f;
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             int h = warp * 2 + hh;
-            int k0 = lane;
-            int k1 = lane + 32;
             float score0 = (k0 < nkeys) ? sScores[h][k0] * 0.0625f : -FLT_MAX;
             float score1 = (k1 < nkeys) ? sScores[h][k1] * 0.0625f : -FLT_MAX;
             float local_max = fmaxf(score0, score1);
-            uint32_t skey = (local_max > -FLT_MAX) ? float_to_ordered(local_max) : 0u;
-            float tile_max = ordered_to_float(redux_max_u32(skey, 0xFFFFFFFFu));
+            uint32_t skey = (local_max > -FLT_MAX) ? __float_as_uint(local_max) : 0u;
+            float tile_max = __uint_as_float(redux_max_u32(skey, 0xFFFFFFFFu));
             float m_old = sM[h];
             float m_new = fmaxf(m_old, tile_max);
             float alpha = (m_old == -FLT_MAX) ? 0.0f : ((m_new == m_old) ? 1.0f : expf(m_old - m_new));
@@ -199,10 +227,6 @@ __global__ void sparse_mqa_tc_kernel(
             float tile_sum = warp_sum(p0 + p1);
             float l_new = sL[h] * alpha + tile_sum;
             if (lane == 0) { sM[h] = m_new; sL[h] = l_new; sAlpha[h] = alpha; }
-            float vs00 = (k0 < nkeys) ? sVScale[k0][0] : 0.0f;
-            float vs01 = (k0 < nkeys) ? sVScale[k0][1] : 0.0f;
-            float vs10 = (k1 < nkeys) ? sVScale[k1][0] : 0.0f;
-            float vs11 = (k1 < nkeys) ? sVScale[k1][1] : 0.0f;
             float p00 = p0 * vs00;
             float p01 = p0 * vs01;
             float p10 = p1 * vs10;
@@ -219,26 +243,31 @@ __global__ void sparse_mqa_tc_kernel(
             float inv01 = inv_from_e8(e8_01);
             float inv10 = inv_from_e8(e8_10);
             float inv11 = inv_from_e8(e8_11);
-            sP0[h][k0] = fp8_e4m3_bits(fminf(fmaxf(p00 * inv00, -448.0f), 448.0f));
-            sP0[h][k1] = fp8_e4m3_bits(fminf(fmaxf(p10 * inv01, -448.0f), 448.0f));
-            sP1[h][k0] = fp8_e4m3_bits(fminf(fmaxf(p01 * inv10, -448.0f), 448.0f));
-            sP1[h][k1] = fp8_e4m3_bits(fminf(fmaxf(p11 * inv11, -448.0f), 448.0f));
+            sP0[swz_offset(h, k0)] = fp8_e4m3_bits(p00 * inv00);
+            sP0[swz_offset(h, k1)] = fp8_e4m3_bits(p10 * inv01);
+            sP1[swz_offset(h, k0)] = fp8_e4m3_bits(p01 * inv10);
+            sP1[swz_offset(h, k1)] = fp8_e4m3_bits(p11 * inv11);
             if (lane == 0) {
-                sP0Scale[h][0] = e8_00;
-                sP0Scale[h][1] = e8_01;
-                sP1Scale[h][0] = e8_10;
-                sP1Scale[h][1] = e8_11;
+                *reinterpret_cast<uint16_t*>(&sP0Scale[h][0]) = (uint16_t)e8_00 | ((uint16_t)e8_01 << 8);
+                *reinterpret_cast<uint16_t*>(&sP1Scale[h][0]) = (uint16_t)e8_10 | ((uint16_t)e8_11 << 8);
             }
         }
         cp_wait0();
         __syncthreads();
 
         {
-            uint8_t* sP = (warp < 4) ? &sP0[0][0] : &sP1[0][0];
+            uint8_t* sP = (warp < 4) ? sP0 : sP1;
             uint8_t* sPScale = (warp < 4) ? &sP0Scale[0][0] : &sP1Scale[0][0];
             int dim_base_warp = warp * 32;
             float alpha0 = sAlpha[groupID];
             float alpha1 = sAlpha[groupID + 8];
+            uint32_t a4[2][4];
+            #pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                int blk = kb * 32 + ((lane + kb) & 31);
+                uint4 av = *reinterpret_cast<const uint4*>(sP + blk * 16);
+                a4[kb][0] = av.x; a4[kb][1] = av.y; a4[kb][2] = av.z; a4[kb][3] = av.w;
+            }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 acc_pv[j][0] *= alpha0; acc_pv[j][1] *= alpha0;
@@ -246,18 +275,10 @@ __global__ void sparse_mqa_tc_kernel(
                 int dim_col = dim_base_warp + j * 8 + groupID;
                 #pragma unroll
                 for (int kb = 0; kb < 2; ++kb) {
-                    uint32_t a[4];
-                    int p_off = kb * 32 + tid4 * 4;
-                    a[0] = *reinterpret_cast<const uint32_t*>(sP + groupID * 80 + p_off);
-                    a[1] = *reinterpret_cast<const uint32_t*>(sP + (groupID + 8) * 80 + p_off);
-                    a[2] = *reinterpret_cast<const uint32_t*>(sP + groupID * 80 + p_off + 16);
-                    a[3] = *reinterpret_cast<const uint32_t*>(sP + (groupID + 8) * 80 + p_off + 16);
-                    uint32_t b0 = 0, b1 = 0;
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        b0 |= ((uint32_t)sK[kb * 32 + tid4 * 4 + i][dim_col]) << (8 * i);
-                        b1 |= ((uint32_t)sK[kb * 32 + tid4 * 4 + 16 + i][dim_col]) << (8 * i);
-                    }
+                    uint32_t a[4] = {a4[kb][0], a4[kb][1], a4[kb][2], a4[kb][3]};
+                    const uint8_t* vb = &sK[kb * 32 + tid4 * 4][dim_col];
+                    uint32_t b0 = (uint32_t)vb[0] | ((uint32_t)vb[272] << 8) | ((uint32_t)vb[544] << 16) | ((uint32_t)vb[816] << 24);
+                    uint32_t b1 = (uint32_t)vb[4352] | ((uint32_t)vb[4624] << 8) | ((uint32_t)vb[4896] << 16) | ((uint32_t)vb[5168] << 24);
                     uint32_t b[2] = {b0, b1};
                     uint8_t sfa = ((lane & 3) < 2) ? sPScale[(groupID + 8 * (lane & 1)) * 2 + kb] : 0;
                     uint8_t sfb = ((lane & 3) == 0) ? 127 : 0;
@@ -303,8 +324,7 @@ __global__ void sparse_mqa_tc_kernel(
             uint8_t out_bytes[32];
             #pragma unroll
             for (int i = 0; i < 32; ++i) {
-                float qf = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
-                out_bytes[i] = fp8_e4m3_bits(qf);
+                out_bytes[i] = fp8_e4m3_bits(vals[i] * inv_scale);
             }
             uint8_t* dst = dst_fp8 + (size_t)t * 4096 + tid * 32;
             *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(out_bytes);

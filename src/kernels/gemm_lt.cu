@@ -104,15 +104,32 @@ struct HeurPref {
 };
 
 static const HeurPref kHeurPrefs[] = {
+    // M = 4096
+    { KIND_MXFP8_BF16, 4096, 18432, 3072, 4 },
     { KIND_MXFP8_BF16, 4096, 4608, 3072, 3 },
     { KIND_MXFP8_BF16, 4096, 3072, 4096, 3 },
-    { KIND_MXFP8_BF16, 8192, 3072, 4096, 4 },
-    { KIND_MXFP8_BF16, 8192, 12288, 3072, 4 },
-    { KIND_MXFP8_BF16, 4096, 4096, 3072, 4 },
-    { KIND_MXFP8_BF16, 4096, 3072, 12288, 3 },
-    { KIND_MXFP8_BF16, 8192, 4096, 3072, 3 },
+    { KIND_MXFP8_BF16, 4096, 3072, 12288, 2 },
+    { KIND_MXFP8_BF16, 4096, 4096, 3072, 3 },
     { KIND_BF16_BF16, 4096, 768, 3072, 2 },
-    { KIND_BF16_BF16, 4096, 3072, 768, 1 },
+    { KIND_BF16_BF16, 4096, 3072, 768, 5 },
+    { KIND_BF16_F32, 4096, 512, 3072, 1 },
+    { KIND_BF16_BF16, 4096, 132, 3072, 3 },
+    // M = 8192
+    { KIND_MXFP8_BF16, 8192, 4608, 3072, 3 },
+    { KIND_MXFP8_BF16, 8192, 3072, 4096, 4 },
+    { KIND_MXFP8_BF16, 8192, 12288, 3072, 3 },
+    { KIND_MXFP8_BF16, 8192, 4096, 3072, 2 },
+    // M = 16384
+    { KIND_MXFP8_BF16, 16384, 18432, 3072, 2 },
+    { KIND_MXFP8_BF16, 16384, 12288, 3072, 1 },
+    { KIND_MXFP8_BF16, 16384, 512, 3072, 2 },
+    // M = 32768
+    { KIND_MXFP8_BF16, 32768, 18432, 3072, 1 },
+    { KIND_MXFP8_BF16, 32768, 12288, 3072, 1 },
+    { KIND_MXFP8_BF16, 32768, 3072, 12288, 3 },
+    { KIND_MXFP8_BF16, 32768, 4096, 3072, 4 },
+    { KIND_MXFP8_BF16, 32768, 512, 3072, 3 },
+    { KIND_BF16_BF16, 32768, 768, 3072, 1 },
 };
 
 static int preferred_heur_index(uint32_t kind, int M, int N, int K) {

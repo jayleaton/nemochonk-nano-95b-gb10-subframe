@@ -233,7 +233,7 @@ fn allocateScratch(state: *CoreState) CoreError!void {
     state.moe_inter_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_MOE_ASSIGN) * (config.MOE_EXPERT_HIDDEN / 32));
     state.moe_quant_latent = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * config.MOE_LATENT_DIM);
     state.moe_quant_latent_scale = try allocScratchTyped(state, u8, @as(usize, config.MAX_ROWS) * (config.MOE_LATENT_DIM / 32));
-    state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 8 * 4);
+    state.gdp_scalars = try allocScratchTyped(state, f32, @as(usize, config.MAX_ROWS) * config.GDP_HEADS * 16 * 4);
     state.moe_tile_offsets = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
     state.moe_tile_offsets2 = try allocScratchTyped(state, u32, (config.MOE_EXPERTS + 1) * 4);
     state.moe_counter = try allocScratchTyped(state, u32, 8);

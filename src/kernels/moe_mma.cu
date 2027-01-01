@@ -7,8 +7,9 @@ static __device__ __forceinline__ float fast_tanh(float x) {
 }
 
 static __device__ __forceinline__ float inv_from_e8(uint8_t e8) {
-    if (e8 == 0) return 0.0f;
-    return __uint_as_float((254u - (uint32_t)e8) << 23);
+    uint32_t e = e8;
+    uint32_t bits = (e == 0u) ? 0u : ((254u - e) << 23);
+    return __uint_as_float(bits);
 }
 
 static __device__ __forceinline__ void cp_async4(void* smem_ptr, const void* gmem_ptr) {
@@ -36,6 +37,16 @@ static __device__ __forceinline__ uint32_t prmt_b32_m(uint32_t a, uint32_t b, ui
     uint32_t d;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
     return d;
+}
+static __device__ __forceinline__ float shfl_xor_f32(float v, int off) {
+    float r;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(off));
+    return r;
+}
+static __device__ __forceinline__ uint32_t shfl_idx_u32(uint32_t v, int lane) {
+    uint32_t r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(lane));
+    return r;
 }
 static __device__ __forceinline__ void mma_mxf4_1x(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sfa, uint32_t sfb) {
     asm volatile(
@@ -181,6 +192,8 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
     const int tid4 = lane & 3;
     const int nbk = K / 32;
     const int n_stages = nbk / 4;
+    const float inv_clamp = 1.0f / clamp_scale;
+    const float clamp_sq = clamp_scale * clamp_scale;
     const uint32_t total_tiles = tile_offsets[E];
     while (true) {
         if (tid == 0) s_tile_idx = atomicAdd(counter, 1u);
@@ -283,28 +296,29 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
                         int j = b * 4 + jj;
                         float v0 = acc[m][j][h * 2];
                         float v1 = acc[m][j][h * 2 + 1];
-                        float c0 = clamp_scale * fast_tanh(v0 / clamp_scale);
-                        float c1 = clamp_scale * fast_tanh(v1 / clamp_scale);
-                        float r0 = fmaxf(0.0f, c0); r0 = r0 * r0;
-                        float r1 = fmaxf(0.0f, c1); r1 = r1 * r1;
+                        float t0 = fast_tanh(v0 * inv_clamp);
+                        float t1 = fast_tanh(v1 * inv_clamp);
+                        float r0 = fmaxf(0.0f, t0); r0 = r0 * r0;
+                        float r1 = fmaxf(0.0f, t1); r1 = r1 * r1;
                         vals[jj * 2] = r0; vals[jj * 2 + 1] = r1;
                         amax = fmaxf(amax, fmaxf(r0, r1));
                     }
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                    uint8_t e8 = float_to_ue8m0_ceil(amax * (1.0f / 6.0f));
+                    amax = fmaxf(amax, shfl_xor_f32(amax, 1));
+                    amax = fmaxf(amax, shfl_xor_f32(amax, 2));
+                    uint8_t e8 = float_to_ue8m0_ceil((amax * clamp_sq) * (1.0f / 6.0f));
                     float inv = inv_from_e8(e8);
+                    float qscale = clamp_sq * inv;
                     uint32_t x = 0;
                     #pragma unroll
                     for (int jj = 0; jj < 4; ++jj) {
-                        float q0 = fminf(fmaxf(vals[jj * 2] * inv, -6.0f), 6.0f);
-                        float q1 = fminf(fmaxf(vals[jj * 2 + 1] * inv, -6.0f), 6.0f);
+                        float q0 = vals[jj * 2] * qscale;
+                        float q1 = vals[jj * 2 + 1] * qscale;
                         x |= static_cast<uint32_t>(f32x2_to_e2m1x2_m(q0, q1)) << (8 * jj);
                     }
-                    uint32_t x0 = __shfl_sync(0xffffffffu, x, quad_base + 0);
-                    uint32_t x1 = __shfl_sync(0xffffffffu, x, quad_base + 1);
-                    uint32_t x2 = __shfl_sync(0xffffffffu, x, quad_base + 2);
-                    uint32_t x3 = __shfl_sync(0xffffffffu, x, quad_base + 3);
+                    uint32_t x0 = shfl_idx_u32(x, quad_base + 0);
+                    uint32_t x1 = shfl_idx_u32(x, quad_base + 1);
+                    uint32_t x2 = shfl_idx_u32(x, quad_base + 2);
+                    uint32_t x3 = shfl_idx_u32(x, quad_base + 3);
                     uint32_t sel1 = (uint32_t)tid4 | ((uint32_t)(4 + tid4) << 4);
                     uint32_t sel2 = ((uint32_t)tid4 << 8) | ((uint32_t)(4 + tid4) << 12);
                     uint32_t outv = prmt_b32_m(x0, x1, sel1) | prmt_b32_m(x2, x3, sel2);

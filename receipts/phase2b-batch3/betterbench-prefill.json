@@ -1,0 +1,48 @@
+{
+ "schema": 1,
+ "kind": "betterbench",
+ "testkit": "0.1.0",
+ "kit": "subframe-0.1.0",
+ "dev": false,
+ "recipe": "nemochonk-nano-95b-a7b-subframe",
+ "machine": {
+  "gpu_sku": "host",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64"
+ },
+ "written": "2027-01-01T11:24:45Z",
+ "target": "candidate",
+ "summary": {
+  "schema": 2,
+  "betterbench_version": "v26.12.1.1",
+  "corpus_version": "1.0",
+  "single_stream": null,
+  "concurrency": [],
+  "prefill": [
+   {
+    "target_depth": 2000,
+    "pp_tps_med": 4728.96,
+    "ttft_p50_ms": 336.01
+   },
+   {
+    "target_depth": 8000,
+    "pp_tps_med": 6725.09,
+    "ttft_p50_ms": 906.46
+   },
+   {
+    "target_depth": 16000,
+    "pp_tps_med": 6735.07,
+    "ttft_p50_ms": 1766.28
+   },
+   {
+    "target_depth": 32000,
+    "pp_tps_med": 6853.37,
+    "ttft_p50_ms": 3458.88
+   }
+  ]
+ }
+}
