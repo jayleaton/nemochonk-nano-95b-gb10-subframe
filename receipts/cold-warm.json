@@ -14,63 +14,60 @@
   "pp": 1,
   "arch": "aarch64"
  },
- "written": "2026-12-31T17:28:06Z",
+ "written": "2027-01-01T19:17:34Z",
  "target": "candidate",
  "check": "cold_warm",
- "verdict": "FAIL",
- "passed": false,
- "boot_s": 11.042,
+ "verdict": "PASS",
+ "passed": true,
+ "boot_s": 22.04,
  "page_cache": "kept",
- "health_probe_ms": 0.49,
+ "health_probe_ms": 0.48,
  "cold": {
   "ok": true,
-  "prompt_tokens": 3149,
-  "completion_tokens": 26,
+  "prompt_tokens": 3141,
+  "completion_tokens": 32,
   "cached_tokens": 0,
-  "ttft_s": 40.298,
-  "wall_s": 41.454,
-  "prefill_tps": 78.14,
-  "decode_tps": 21.63
+  "ttft_s": 0.8561,
+  "wall_s": 1.8431,
+  "prefill_tps": 3668.83,
+  "decode_tps": 31.41
  },
  "warm": {
   "ok": 2,
   "total": 2,
-  "ttft_s": 41.5403,
-  "decode_tps": 20.59,
-  "cached_tokens": 0
+  "ttft_s": 0.2306,
+  "decode_tps": 30.98,
+  "cached_tokens": 3141
  },
  "warm_runs": [
   {
    "ok": true,
-   "prompt_tokens": 3251,
-   "completion_tokens": 3,
-   "cached_tokens": 0,
-   "ttft_s": 41.5971,
-   "wall_s": 41.6933,
-   "prefill_tps": 78.15,
-   "decode_tps": 20.79
+   "prompt_tokens": 3220,
+   "completion_tokens": 32,
+   "cached_tokens": 3141,
+   "ttft_s": 0.2312,
+   "wall_s": 1.2318,
+   "prefill_tps": 13929.54,
+   "decode_tps": 30.98
   },
   {
    "ok": true,
-   "prompt_tokens": 3251,
-   "completion_tokens": 3,
-   "cached_tokens": 0,
-   "ttft_s": 41.4835,
-   "wall_s": 41.5816,
-   "prefill_tps": 78.37,
-   "decode_tps": 20.38
+   "prompt_tokens": 3220,
+   "completion_tokens": 32,
+   "cached_tokens": 3141,
+   "ttft_s": 0.2301,
+   "wall_s": 1.2305,
+   "prefill_tps": 13996.53,
+   "decode_tps": 30.99
   }
  ],
  "speedup": {
-  "ttft_ratio": 1.0308,
-  "ttft_speedup_x": 0.97,
-  "decode_tps_cold": 21.63,
-  "decode_tps_warm": 20.59
+  "ttft_ratio": 0.2694,
+  "ttft_speedup_x": 3.712,
+  "decode_tps_cold": 31.41,
+  "decode_tps_warm": 30.98
  },
- "duration_s": 124.73,
- "failures": [
-  "warm request had cached_tokens=0 (expected > 0 cache hit)",
-  "warm TTFT (41.5403s) not faster than cold TTFT (40.2980s)"
- ],
+ "duration_s": 4.307,
+ "failures": [],
  "warnings": []
 }
