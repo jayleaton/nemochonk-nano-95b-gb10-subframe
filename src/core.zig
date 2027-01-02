@@ -1465,7 +1465,10 @@ fn forwardBatchFastCore(
                 config.DSA_NORM_EPS,
                 state.stream,
             );
-            if (bi == 0) quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
+            // Why: nc_layernorm_quantize_fast above overwrote act_fp8/act_scale with the indexer
+            // q_input_norm output; wqkv must read the attention-normed input (as forwardBatchCore
+            // and mtpCacheOnlyForwardFast do), so requantize normed_a for every SMQA block.
+            quantizeAct(state, state.normed_a, total_rows, M128, config.DIM);
             try ltCheck(cuda.nc_lt_mxfp8_bf16(
                 lt,
                 @ptrCast(state.act_fp8.?),

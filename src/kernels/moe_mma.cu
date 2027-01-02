@@ -353,9 +353,10 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
                     uint32_t x1 = shfl_idx_u32(x, quad_base + 1);
                     uint32_t x2 = shfl_idx_u32(x, quad_base + 2);
                     uint32_t x3 = shfl_idx_u32(x, quad_base + 3);
-                    uint32_t sel1 = (uint32_t)tid4 | ((uint32_t)(4 + tid4) << 4);
-                    uint32_t sel2 = ((uint32_t)tid4 << 8) | ((uint32_t)(4 + tid4) << 12);
-                    uint32_t outv = prmt_b32_m(x0, x1, sel1) | prmt_b32_m(x2, x3, sel2);
+                    // Why: generic prmt.b32 has no zeroing selector (a 0 nibble copies byte 0 of the first
+                    // operand), so OR-ing two half-filled permutes leaks foreign codes; merge with a third prmt.
+                    uint32_t sel = (uint32_t)tid4 | ((uint32_t)(4 + tid4) << 4);
+                    uint32_t outv = prmt_b32_m(prmt_b32_m(x0, x1, sel), prmt_b32_m(x2, x3, sel), 0x5410u);
                     if (row_local < rows_valid) {
                         uint32_t row_global = start + (uint32_t)m0 + (uint32_t)row_local;
                         *reinterpret_cast<uint32_t*>(inter_fp4 + (size_t)row_global * (N / 2) + n_tile * (BN / 2) + b * 16 + tid4 * 4) = outv;
