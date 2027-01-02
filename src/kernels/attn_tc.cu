@@ -217,9 +217,8 @@ __global__ void sparse_mqa_tc_kernel(
             float score0 = (k0 < nkeys) ? sScores[h][k0] * 0.0625f : -FLT_MAX;
             float score1 = (k1 < nkeys) ? sScores[h][k1] * 0.0625f : -FLT_MAX;
             float local_max = fmaxf(score0, score1);
-            // Why: raw IEEE bits do not order negative floats under an unsigned max.
-            uint32_t skey = float_to_ordered(local_max);
-            float tile_max = ordered_to_float(redux_max_u32(skey, 0xFFFFFFFFu));
+            uint32_t skey = (local_max > -FLT_MAX) ? __float_as_uint(local_max) : 0u;
+            float tile_max = __uint_as_float(redux_max_u32(skey, 0xFFFFFFFFu));
             float m_old = sM[h];
             float m_new = fmaxf(m_old, tile_max);
             float alpha = (m_old == -FLT_MAX) ? 0.0f : ((m_new == m_old) ? 1.0f : expf(m_old - m_new));

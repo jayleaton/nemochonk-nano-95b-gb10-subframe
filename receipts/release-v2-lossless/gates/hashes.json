@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "tokens": 16,
+  "greedy_seed": 1234,
+  "sampled": {
+    "temperature": 0.7,
+    "top_p": 0.95
+  },
+  "seeds": [
+    101,
+    202
+  ],
+  "prompts": {
+    "fibonacci-raw": {
+      "kind": "completion",
+      "prompt": "Write an iterative Fibonacci function in Python."
+    },
+    "gpu-chat-no-think": {
+      "kind": "chat",
+      "prompt": "Explain GPU memory bandwidth in two short sentences.",
+      "thinking": false
+    }
+  },
+  "expected": {
+    "*": {
+      "fibonacci-raw": {
+        "greedy": "e25ab1991e29780241ad84c8d461158defc47c750e1b715da9668df2e4761f9f",
+        "sampled": [
+          "0add82d0362ddd42dfc573ce0306729218c5a67b450700b68289523a73d5a4b6",
+          "cbc0f8e5b7523ef4b086791c71ca9bd6c897450a122f2e6e9a78df8145dcc36d"
+        ]
+      },
+      "gpu-chat-no-think": {
+        "greedy": "4b69a91664002cc69babed1be7388c35c01a35d30f93af12fcb6648d516e6c6a",
+        "sampled": [
+          "f4c38bae5c21fa19992b12a54c074d80578c7c5b3a3b88da88383b7bc3f6efaa",
+          "0eaa7f71d17981cd0433a952a7351173f9eeddf8a1898f8491fafed15458797c"
+        ]
+      }
+    }
+  }
+}

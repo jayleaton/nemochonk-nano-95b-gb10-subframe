@@ -1,0 +1,32 @@
+{
+  "abi_version": "1.0",
+  "backend": "cuda",
+  "capabilities": {
+    "backend": "cuda",
+    "execution_kind": "causal_lm",
+    "lang": "zig",
+    "model_id": "nemochonk-nano-95b-a7b-subframe",
+    "mtp": true,
+    "vision": false,
+    "weight_format": "mixed_mxfp8_mxfp4"
+  },
+  "checks": [
+    "vtable",
+    "probe_caps",
+    "create_and_load",
+    "describe_and_json",
+    "slot_lifecycle",
+    "prefill_decode_verify",
+    "slot_cow",
+    "step_buffer_and_geometry",
+    "unknown_step_flag_rejection",
+    "batch_commit_preflight_atomicity",
+    "logits_topk",
+    "in_model_mtp"
+  ],
+  "core": "./libnemochonk_nano_subframe.so",
+  "max_batch_slots": 4,
+  "model_id": "nemochonk-nano-95b-a7b-subframe",
+  "status": "ok",
+  "vocab_size": 262144
+}

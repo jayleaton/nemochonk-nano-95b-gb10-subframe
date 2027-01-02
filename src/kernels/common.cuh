@@ -1,3 +1,8 @@
+// Modified for SubFrame.
+// Small low-level quantization/scaling helpers in this file are adapted from
+// MiaAI-Lab/NemoChonk-Engine (Apache-2.0),
+// https://github.com/MiaAI-Lab/NemoChonk-Engine.
+// See the NOTICE file for attribution.
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>

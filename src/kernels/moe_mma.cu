@@ -1,9 +1,7 @@
 #include "common.cuh"
 
 static __device__ __forceinline__ float fast_tanh(float x) {
-    float r;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
+    return tanhf(x);
 }
 
 static __device__ __forceinline__ float inv_from_e8(uint8_t e8) {
@@ -20,10 +18,8 @@ static __device__ __forceinline__ void cp_async16(void* smem_ptr, const void* gm
     uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr));
 }
-
 static __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
 static __device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n"); }
-static __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n"); }
 
 // Reorder expert weights from [E][N][K/2] to tiled [E][n_tiles][n_stages][128][64] (KSTAGE=128 packed FP4).
 __global__ void reorder_experts_tiled_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int E, int N, int K) {
@@ -57,167 +53,145 @@ extern "C" void nc_reorder_experts_tiled(const void* src, void* dst, int E, int 
 }
 
 // ---------------------------------------------------------------------------
-// FP4xFP4 fast path (prefill/verify, BM=192, BN=128)
+// W4A16 fast path (prefill/verify, BM=96, BN=128, KSTAGE=64):
+// BF16 activations x MXFP4 weights (dequantized to BF16 in smem).
+// Padded shared-memory strides avoid bank conflicts on MMA fragment loads:
+//   A/B row stride 144 B (36 words -> bank = lane), packed-B stride 48 B.
+// Single-buffered A/B, double-buffered packed-B/scales.
+// smem = 45568 B -> 2 blocks/SM on sm_121.
 // ---------------------------------------------------------------------------
-constexpr int BM = 192, BN = 128, THREADS = 192, MT = 2;
+constexpr int BM = 96, BN = 128, THREADS = 192;
+constexpr int KSTAGE = 64;
+constexpr int STRIDE_A = 144;
+constexpr int STRIDE_B = 144;
+constexpr int STRIDE_BP = 48;
+constexpr int SMEM_A = BM * STRIDE_A;
+constexpr int SMEM_BP = BN * STRIDE_BP;
+constexpr int SMEM_B = BN * STRIDE_B;
+constexpr int SMEM_SB = BN * 4;
+constexpr int SMEM_BYTES = SMEM_A + 2 * SMEM_BP + SMEM_B + 2 * SMEM_SB;
 
-static __device__ __forceinline__ uint8_t f32x2_to_e2m1x2_m(float lo, float hi) {
-    uint16_t storage;
-    asm("{ .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\n mov.b16 %0, {t, 0};\n }"
-        : "=h"(storage) : "f"(lo), "f"(hi));
-    return static_cast<uint8_t>(storage);
-}
-static __device__ __forceinline__ uint32_t prmt_b32_m(uint32_t a, uint32_t b, uint32_t sel) {
-    uint32_t d;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
-    return d;
-}
-static __device__ __forceinline__ float shfl_xor_f32(float v, int off) {
-    float r;
-    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(off));
-    return r;
-}
-static __device__ __forceinline__ uint32_t shfl_idx_u32(uint32_t v, int lane) {
-    uint32_t r;
-    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v), "r"(lane));
-    return r;
-}
-static __device__ __forceinline__ void mma_mxf4_1x(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sfa, uint32_t sfb) {
+static __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
     asm volatile(
-        "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-        "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sfa), "n"((uint16_t)0), "n"((uint16_t)0),
-          "r"(sfb), "n"((uint16_t)0), "n"((uint16_t)0));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-constexpr int FP4_SA_STRIDE = 80, FP4_SB_STRIDE = 80;
+static __device__ __forceinline__ uint2 dequant_fp4x4_to_bf16x4(uint16_t p, float scale) {
+    uint8_t b0 = static_cast<uint8_t>(p & 0xFF);
+    uint8_t b1 = static_cast<uint8_t>(p >> 8);
+    float2 f0 = decode_fp4x2(b0);
+    float2 f1 = decode_fp4x2(b1);
+    __nv_bfloat162 o0 = __floats2bfloat162_rn(f0.x * scale, f0.y * scale);
+    __nv_bfloat162 o1 = __floats2bfloat162_rn(f1.x * scale, f1.y * scale);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out.y = *reinterpret_cast<const uint32_t*>(&o1);
+    return out;
+}
 
-static __device__ __forceinline__ void stage_w1_A(
-    int stage, int tid, uint32_t start, int m0, int rows_valid, int active_rows,
-    int K, int nbk, const uint8_t* qlat, const uint8_t* qlat_s, const uint32_t* gt,
-    uint8_t* sA, uint8_t* sSA)
+static __device__ __forceinline__ void stage_A_w1_bf16(
+    int stage64, int tid, uint32_t start, int m0, int rows_valid, int active_rows,
+    int K, const uint8_t* src, const uint32_t* gt, uint8_t* sA)
 {
-    int base = stage * 4;
-    int k_stage_base = stage * 64;
-    int arow = tid >> 2;
-    int achunk = tid & 3;
-    constexpr int ROWS_PER_ITER = THREADS / 4;
-    #pragma unroll 1
-    for (int it = 0; it < BM / ROWS_PER_ITER; ++it) {
-        int r = arow + it * ROWS_PER_ITER;
+    int k0 = stage64 * KSTAGE;
+    for (int task = tid; task < BM * 8; task += THREADS) {
+        int r = task >> 3;
+        int chunk = task & 7;
         if (r >= active_rows) continue;
-        uint8_t* dst = sA + r * FP4_SA_STRIDE + achunk * 16;
+        uint8_t* dst = sA + r * STRIDE_A + chunk * 16;
         if (r < rows_valid) {
             uint32_t assignment = start + (uint32_t)m0 + (uint32_t)r;
             uint32_t token = gt[assignment];
-            cp_async16(dst, qlat + (size_t)token * (K / 2) + k_stage_base + achunk * 16);
-            if (achunk == 0) cp_async4(sSA + r * 4, qlat_s + (size_t)token * nbk + base);
+            cp_async16(dst, src + (size_t)token * K * 2 + (size_t)k0 * 2 + chunk * 16);
         } else {
-            *reinterpret_cast<uint32_t*>(dst) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 4) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 8) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 12) = 0u;
-            if (achunk == 0) *reinterpret_cast<uint32_t*>(sSA + r * 4) = 0u;
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
         }
     }
 }
 
-static __device__ __forceinline__ void stage_w1_B(
-    int stage, int tid, int e, int n_tile, int N, int K, int nbk,
-    const uint8_t* w1, const uint8_t* w1s, uint8_t* sB, uint8_t* sSB)
+static __device__ __forceinline__ void stage_A_w2_bf16(
+    int stage64, int tid, uint32_t start, int m0, int rows_valid, int active_rows,
+    int K, const uint8_t* src, uint8_t* sA)
 {
-    int base = stage * 4;
-    int n_tiles = N / BN;
-    int n_stages = K / 128;
-    const uint8_t* tile = w1 + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * (BN * 64);
-    for (int task = tid; task < 4 * BN; task += THREADS) {
-        int col = task >> 2;
-        int chunk = task & 3;
-        int n = n_tile * BN + col;
-        uint8_t* dst = sB + col * FP4_SB_STRIDE + chunk * 16;
-        if (n < N) {
-            cp_async16(dst, tile + task * 16);
-            if (chunk == 0) cp_async4(sSB + col * 4, w1s + ((size_t)e * N + n) * nbk + base);
-        } else {
-            *reinterpret_cast<uint32_t*>(dst) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 4) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 8) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 12) = 0u;
-            if (chunk == 0) *reinterpret_cast<uint32_t*>(sSB + col * 4) = 0u;
-        }
-    }
-}
-
-static __device__ __forceinline__ void stage_w2_A(
-    int stage, int tid, uint32_t start, int m0, int rows_valid, int active_rows,
-    int K, int nbk, const uint8_t* inter, const uint8_t* inter_s,
-    uint8_t* sA, uint8_t* sSA)
-{
-    int base = stage * 4;
-    int k_stage_base = stage * 64;
-    int arow = tid >> 2;
-    int achunk = tid & 3;
-    constexpr int ROWS_PER_ITER = THREADS / 4;
-    #pragma unroll 1
-    for (int it = 0; it < BM / ROWS_PER_ITER; ++it) {
-        int r = arow + it * ROWS_PER_ITER;
+    int k0 = stage64 * KSTAGE;
+    for (int task = tid; task < BM * 8; task += THREADS) {
+        int r = task >> 3;
+        int chunk = task & 7;
         if (r >= active_rows) continue;
-        uint8_t* dst = sA + r * FP4_SA_STRIDE + achunk * 16;
+        uint8_t* dst = sA + r * STRIDE_A + chunk * 16;
         if (r < rows_valid) {
             uint32_t row_global = start + (uint32_t)m0 + (uint32_t)r;
-            cp_async16(dst, inter + (size_t)row_global * (K / 2) + k_stage_base + achunk * 16);
-            if (achunk == 0) cp_async4(sSA + r * 4, inter_s + (size_t)row_global * nbk + base);
+            cp_async16(dst, src + (size_t)row_global * K * 2 + (size_t)k0 * 2 + chunk * 16);
         } else {
-            *reinterpret_cast<uint32_t*>(dst) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 4) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 8) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 12) = 0u;
-            if (achunk == 0) *reinterpret_cast<uint32_t*>(sSA + r * 4) = 0u;
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
         }
     }
 }
 
-static __device__ __forceinline__ void stage_w2_B(
-    int stage, int tid, int e, int n_tile, int N, int K, int nbk,
-    const uint8_t* w2, const uint8_t* w2s, uint8_t* sB, uint8_t* sSB)
+static __device__ __forceinline__ void stage_B_packed_64(
+    int stage64, int tid, int e, int n_tile, int N, int K, int nbk,
+    const uint8_t* w, uint8_t* sBp)
 {
-    int base = stage * 4;
     int n_tiles = N / BN;
-    int n_stages = K / 128;
-    const uint8_t* tile = w2 + (((size_t)e * n_tiles + n_tile) * n_stages + stage) * (BN * 64);
-    for (int task = tid; task < 4 * BN; task += THREADS) {
-        int col = task >> 2;
-        int chunk = task & 3;
+    int n_stages_128 = K / 128;
+    int stage128 = stage64 >> 1;
+    int sub = stage64 & 1;
+    const uint8_t* tile = w + (((size_t)e * n_tiles + n_tile) * n_stages_128 + stage128) * (BN * 64);
+    const uint8_t* sub_tile = tile + sub * 32;
+    for (int task = tid; task < BN * 2; task += THREADS) {
+        int col = task >> 1;
+        int chunk = task & 1;
+        cp_async16(sBp + col * STRIDE_BP + chunk * 16, sub_tile + col * 64 + chunk * 16);
+    }
+}
+
+static __device__ __forceinline__ void load_scales_128(
+    int stage128, int tid, int e, int n_tile, int N, int K, int nbk,
+    const uint8_t* ws, uint8_t* sSB)
+{
+    for (int col = tid; col < BN; col += THREADS) {
         int n = n_tile * BN + col;
-        uint8_t* dst = sB + col * FP4_SB_STRIDE + chunk * 16;
         if (n < N) {
-            cp_async16(dst, tile + task * 16);
-            if (chunk == 0) cp_async4(sSB + col * 4, w2s + ((size_t)e * N + n) * nbk + base);
+            const uint8_t* sp = ws + ((size_t)e * N + n) * nbk + stage128 * 4;
+            cp_async4(sSB + col * 4, sp);
         } else {
-            *reinterpret_cast<uint32_t*>(dst) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 4) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 8) = 0u;
-            *reinterpret_cast<uint32_t*>(dst + 12) = 0u;
-            if (chunk == 0) *reinterpret_cast<uint32_t*>(sSB + col * 4) = 0u;
+            *reinterpret_cast<uint32_t*>(sSB + col * 4) = 0u;
         }
     }
 }
 
-__global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
-    const uint8_t* __restrict__ quant_latent, const uint8_t* __restrict__ quant_latent_scale,
-    const uint32_t* __restrict__ group_token, const uint32_t* __restrict__ offsets,
+static __device__ __forceinline__ void dequant_B_bf16(int tid, const uint8_t* sBp, const uint8_t* sSB, int sub, uint8_t* sB) {
+    for (int task = tid; task < BN * 8; task += THREADS) {
+        int col = task >> 3;
+        int chunk = task & 7;
+        uint32_t word = *reinterpret_cast<const uint32_t*>(sBp + col * STRIDE_BP + chunk * 4);
+        int block = chunk >> 2;
+        float scale = ue8m0_to_float(sSB[col * 4 + sub * 2 + block]);
+        uint2 lo = dequant_fp4x4_to_bf16x4(static_cast<uint16_t>(word & 0xFFFFu), scale);
+        uint2 hi = dequant_fp4x4_to_bf16x4(static_cast<uint16_t>(word >> 16), scale);
+        uint4 out = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        *reinterpret_cast<uint4*>(sB + col * STRIDE_B + chunk * 16) = out;
+    }
+}
+
+__global__ void __launch_bounds__(THREADS, 2) moe_w1_w4a16_kernel(
+    const uint8_t* __restrict__ latent_bf16, const uint32_t* __restrict__ group_token,
+    const uint32_t* __restrict__ offsets,
     const uint8_t* __restrict__ w1_data, const uint8_t* __restrict__ w1_scale,
-    uint8_t* __restrict__ inter_fp4, uint8_t* __restrict__ inter_scale,
+    uint8_t* __restrict__ inter_bf16,
     const uint32_t* __restrict__ tile_offsets, uint32_t* __restrict__ counter,
     int E, int N, int K, int n_tiles, float clamp_scale)
 {
-    __shared__ __align__(16) uint8_t sA[BM * FP4_SA_STRIDE];
-    __shared__ __align__(16) uint8_t sB[2][BN * FP4_SB_STRIDE];
-    __shared__ __align__(16) uint8_t sSA[BM * 4];
-    __shared__ __align__(16) uint8_t sSB[2][BN * 4];
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* sA = smem;
+    uint8_t* sBp0 = sA + SMEM_A;
+    uint8_t* sBp1 = sBp0 + SMEM_BP;
+    uint8_t* sB = sBp1 + SMEM_BP;
+    uint8_t* sSB0 = sB + SMEM_B;
+    uint8_t* sSB1 = sSB0 + SMEM_SB;
     __shared__ uint32_t s_tile_idx;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -225,9 +199,8 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
     const int groupID = lane >> 2;
     const int tid4 = lane & 3;
     const int nbk = K / 32;
-    const int n_stages = nbk / 4;
+    const int n_stages64 = K / KSTAGE;
     const float inv_clamp = 1.0f / clamp_scale;
-    const float clamp_sq = clamp_scale * clamp_scale;
     const uint32_t total_tiles = tile_offsets[E];
     while (true) {
         if (tid == 0) s_tile_idx = atomicAdd(counter, 1u);
@@ -247,146 +220,112 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w1_fp4_kernel(
         if (m0 >= M_e) continue;
         int rows_valid = min(BM, M_e - m0);
         int active_rows = min(BM, ((rows_valid + 15) / 16) * 16);
-        bool active = (warp * 32 < rows_valid);
+        bool active = (warp * 16 < rows_valid);
         for (int nt = group * 16; nt < min((group + 1) * 16, n_tiles); ++nt) {
         int n_tile = nt;
-        float acc[2][16][4];
+        float acc[16][4];
         #pragma unroll
-        for (int m = 0; m < 2; ++m) for (int j = 0; j < 16; ++j) for (int i = 0; i < 4; ++i) acc[m][j][i] = 0.0f;
-        stage_w1_A(0, tid, start, m0, rows_valid, active_rows, K, nbk,
-                   quant_latent, quant_latent_scale, group_token, sA, sSA);
+        for (int j = 0; j < 16; ++j) for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+        stage_A_w1_bf16(0, tid, start, m0, rows_valid, active_rows, K, latent_bf16, group_token, sA);
+        stage_B_packed_64(0, tid, e, n_tile, N, K, nbk, w1_data, sBp0);
+        load_scales_128(0, tid, e, n_tile, N, K, nbk, w1_scale, sSB0);
         cp_commit();
-        stage_w1_B(0, tid, e, n_tile, N, K, nbk, w1_data, w1_scale, sB[0], sSB[0]);
-        cp_commit();
-        for (int stage = 0; stage < n_stages; ++stage) {
-            int cur = stage & 1;
-            if (stage + 1 < n_stages) {
-                int nxt = cur ^ 1;
-                stage_w1_B(stage + 1, tid, e, n_tile, N, K, nbk, w1_data, w1_scale, sB[nxt], sSB[nxt]);
+        cp_wait0();
+        __syncthreads();
+        dequant_B_bf16(tid, sBp0, sSB0, 0, sB);
+        __syncthreads();
+        for (int stage64 = 0; stage64 < n_stages64; ++stage64) {
+            int cur = stage64 & 1;
+            int nxt = cur ^ 1;
+            uint8_t* sBp_nxt = (nxt == 0) ? sBp0 : sBp1;
+            if (stage64 + 1 < n_stages64) {
+                stage_B_packed_64(stage64 + 1, tid, e, n_tile, N, K, nbk, w1_data, sBp_nxt);
+                if (((stage64 + 1) & 1) == 0) {
+                    int next_scale_idx = ((stage64 + 1) >> 1) & 1;
+                    uint8_t* sSB_nxt = (next_scale_idx == 0) ? sSB0 : sSB1;
+                    load_scales_128((stage64 + 1) >> 1, tid, e, n_tile, N, K, nbk, w1_scale, sSB_nxt);
+                }
                 cp_commit();
-                cp_wait1();
-            } else {
-                cp_wait0();
             }
-            __syncthreads();
             if (active) {
                 #pragma unroll
-                for (int kb = 0; kb < 2; ++kb) {
-                    int rb = warp * 32;
-                    const uint8_t* r00 = sA + (rb + groupID) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r01 = sA + (rb + groupID + 8) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r10 = sA + (rb + 16 + groupID) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r11 = sA + (rb + 16 + groupID + 8) * FP4_SA_STRIDE + kb * 32;
-                    uint32_t a0[4], a1[4];
-                    a0[0] = *reinterpret_cast<const uint32_t*>(r00 + tid4 * 4);
-                    a0[1] = *reinterpret_cast<const uint32_t*>(r01 + tid4 * 4);
-                    a0[2] = *reinterpret_cast<const uint32_t*>(r00 + tid4 * 4 + 16);
-                    a0[3] = *reinterpret_cast<const uint32_t*>(r01 + tid4 * 4 + 16);
-                    a1[0] = *reinterpret_cast<const uint32_t*>(r10 + tid4 * 4);
-                    a1[1] = *reinterpret_cast<const uint32_t*>(r11 + tid4 * 4);
-                    a1[2] = *reinterpret_cast<const uint32_t*>(r10 + tid4 * 4 + 16);
-                    a1[3] = *reinterpret_cast<const uint32_t*>(r11 + tid4 * 4 + 16);
-                    uint32_t sfa0 = 0, sfa1 = 0;
-                    if (tid4 == 0) {
-                        sfa0 = *reinterpret_cast<const uint16_t*>(sSA + (rb + groupID) * 4 + kb * 2);
-                        sfa1 = *reinterpret_cast<const uint16_t*>(sSA + (rb + 16 + groupID) * 4 + kb * 2);
-                    } else if (tid4 == 1) {
-                        sfa0 = *reinterpret_cast<const uint16_t*>(sSA + (rb + groupID + 8) * 4 + kb * 2);
-                        sfa1 = *reinterpret_cast<const uint16_t*>(sSA + (rb + 16 + groupID + 8) * 4 + kb * 2);
-                    }
+                for (int ks = 0; ks < 4; ++ks) {
+                    int rb = warp * 16;
+                    const uint8_t* a00 = sA + (rb + groupID) * STRIDE_A + ks * 32 + tid4 * 4;
+                    const uint8_t* a01 = sA + (rb + groupID + 8) * STRIDE_A + ks * 32 + tid4 * 4;
+                    uint32_t a[4];
+                    a[0] = *reinterpret_cast<const uint32_t*>(a00);
+                    a[1] = *reinterpret_cast<const uint32_t*>(a01);
+                    a[2] = *reinterpret_cast<const uint32_t*>(a00 + 16);
+                    a[3] = *reinterpret_cast<const uint32_t*>(a01 + 16);
                     #pragma unroll
                     for (int j = 0; j < 16; ++j) {
                         int col = j * 8 + groupID;
-                        const uint8_t* brow = sB[cur] + col * FP4_SB_STRIDE + kb * 32;
+                        const uint8_t* brow = sB + col * STRIDE_B + ks * 32;
                         uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(brow + tid4 * 4),
                                          *reinterpret_cast<const uint32_t*>(brow + tid4 * 4 + 16)};
-                        uint32_t sfb = (tid4 == 0) ? *reinterpret_cast<const uint16_t*>(sSB[cur] + col * 4 + kb * 2) : 0;
-                        mma_mxf4_1x(acc[0][j], a0, b, sfa0, sfb);
-                        mma_mxf4_1x(acc[1][j], a1, b, sfa1, sfb);
+                        mma_bf16(acc[j], a, b);
                     }
                 }
             }
             __syncthreads();
-            if (stage + 1 < n_stages) {
-                stage_w1_A(stage + 1, tid, start, m0, rows_valid, active_rows, K, nbk,
-                           quant_latent, quant_latent_scale, group_token, sA, sSA);
+            if (stage64 + 1 < n_stages64) {
+                cp_wait0();
+                __syncthreads();
+                int next_scale_idx = ((stage64 + 1) >> 1) & 1;
+                uint8_t* sSB_next_cur = (next_scale_idx == 0) ? sSB0 : sSB1;
+                int next_sub = (stage64 + 1) & 1;
+                dequant_B_bf16(tid, sBp_nxt, sSB_next_cur, next_sub, sB);
+                stage_A_w1_bf16(stage64 + 1, tid, start, m0, rows_valid, active_rows, K, latent_bf16, group_token, sA);
                 cp_commit();
+                cp_wait0();
+                __syncthreads();
             }
         }
         if (active) {
-            int rb = warp * 32;
-            int quad_base = lane & ~3;
-            #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            int rb = warp * 16;
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                int row_local = rb + m * 16 + groupID + 8 * h;
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    float vals[8];
-                    float amax = 0.0f;
+                int row_local = rb + groupID + 8 * h;
+                if (row_local < rows_valid) {
+                    uint32_t row_global = start + (uint32_t)m0 + (uint32_t)row_local;
                     #pragma unroll
-                    for (int jj = 0; jj < 4; ++jj) {
-                        int j = b * 4 + jj;
-                        float v0 = acc[m][j][h * 2];
-                        float v1 = acc[m][j][h * 2 + 1];
-                        float t0 = fast_tanh(v0 * inv_clamp);
-                        float t1 = fast_tanh(v1 * inv_clamp);
-                        float r0 = fmaxf(0.0f, t0); r0 = r0 * r0;
-                        float r1 = fmaxf(0.0f, t1); r1 = r1 * r1;
-                        vals[jj * 2] = r0; vals[jj * 2 + 1] = r1;
-                        amax = fmaxf(amax, fmaxf(r0, r1));
-                    }
-                    amax = fmaxf(amax, shfl_xor_f32(amax, 1));
-                    amax = fmaxf(amax, shfl_xor_f32(amax, 2));
-                    uint8_t e8 = float_to_ue8m0_ceil((amax * clamp_sq) * (1.0f / 6.0f));
-                    float inv = inv_from_e8(e8);
-                    float qscale = clamp_sq * inv;
-                    uint32_t x = 0;
-                    #pragma unroll
-                    for (int jj = 0; jj < 4; ++jj) {
-                        float q0 = vals[jj * 2] * qscale;
-                        float q1 = vals[jj * 2 + 1] * qscale;
-                        x |= static_cast<uint32_t>(f32x2_to_e2m1x2_m(q0, q1)) << (8 * jj);
-                    }
-                    uint32_t x0 = shfl_idx_u32(x, quad_base + 0);
-                    uint32_t x1 = shfl_idx_u32(x, quad_base + 1);
-                    uint32_t x2 = shfl_idx_u32(x, quad_base + 2);
-                    uint32_t x3 = shfl_idx_u32(x, quad_base + 3);
-                    // Why: generic prmt.b32 has no zeroing selector (a 0 nibble copies byte 0 of the first
-                    // operand), so OR-ing two half-filled permutes leaks foreign codes; merge with a third prmt.
-                    uint32_t sel = (uint32_t)tid4 | ((uint32_t)(4 + tid4) << 4);
-                    uint32_t outv = prmt_b32_m(prmt_b32_m(x0, x1, sel), prmt_b32_m(x2, x3, sel), 0x5410u);
-                    if (row_local < rows_valid) {
-                        uint32_t row_global = start + (uint32_t)m0 + (uint32_t)row_local;
-                        *reinterpret_cast<uint32_t*>(inter_fp4 + (size_t)row_global * (N / 2) + n_tile * (BN / 2) + b * 16 + tid4 * 4) = outv;
-                        if (tid4 == 0) {
-                            int blk = n_tile * 4 + b;
-                            inter_scale[(size_t)row_global * (N / 32) + blk] = e8;
-                        }
+                    for (int j = 0; j < 16; ++j) {
+                        int col_base = n_tile * BN + j * 8 + tid4 * 2;
+                        float v0 = acc[j][h * 2];
+                        float v1 = acc[j][h * 2 + 1];
+                        float t0 = tanhf(v0 * inv_clamp);
+                        float t1 = tanhf(v1 * inv_clamp);
+                        float r0 = fmaxf(0.0f, t0) * clamp_scale; r0 = r0 * r0;
+                        float r1 = fmaxf(0.0f, t1) * clamp_scale; r1 = r1 * r1;
+                        __nv_bfloat162 b2 = __floats2bfloat162_rn(r0, r1);
+                        *reinterpret_cast<uint32_t*>(inter_bf16 + (size_t)row_global * N * 2 + col_base * 2) = *reinterpret_cast<const uint32_t*>(&b2);
                     }
                 }
             }
-            }
         }
+        __syncthreads();
         }
         __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(THREADS, 2) moe_w2_fp4_kernel(
-    const uint8_t* __restrict__ inter_fp4, const uint8_t* __restrict__ inter_scale,
+__global__ void __launch_bounds__(THREADS, 2) moe_w2_w4a16_kernel(
+    const uint8_t* __restrict__ inter_bf16,
     const uint8_t* __restrict__ w2_data, const uint8_t* __restrict__ w2_scale,
     const float* __restrict__ group_weight, const uint32_t* __restrict__ group_slot,
     const uint32_t* __restrict__ offsets,
-    bf16* __restrict__ assign_out,
+    float* __restrict__ assign_out,
     const uint32_t* __restrict__ tile_offsets, uint32_t* __restrict__ counter,
     int E, int N, int K, int n_tiles)
 {
-    __shared__ __align__(16) uint8_t sA[BM * FP4_SA_STRIDE];
-    __shared__ __align__(16) uint8_t sB[2][BN * FP4_SB_STRIDE];
-    __shared__ __align__(16) uint8_t sSA[BM * 4];
-    __shared__ __align__(16) uint8_t sSB[2][BN * 4];
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* sA = smem;
+    uint8_t* sBp0 = sA + SMEM_A;
+    uint8_t* sBp1 = sBp0 + SMEM_BP;
+    uint8_t* sB = sBp1 + SMEM_BP;
+    uint8_t* sSB0 = sB + SMEM_B;
+    uint8_t* sSB1 = sSB0 + SMEM_SB;
     __shared__ uint32_t s_tile_idx;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -394,7 +333,7 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w2_fp4_kernel(
     const int groupID = lane >> 2;
     const int tid4 = lane & 3;
     const int nbk = K / 32;
-    const int n_stages = nbk / 4;
+    const int n_stages64 = K / KSTAGE;
     const uint32_t total_tiles = tile_offsets[E];
     while (true) {
         if (tid == 0) s_tile_idx = atomicAdd(counter, 1u);
@@ -413,131 +352,130 @@ __global__ void __launch_bounds__(THREADS, 2) moe_w2_fp4_kernel(
         if (m0 >= M_e) continue;
         int rows_valid = min(BM, M_e - m0);
         int active_rows = min(BM, ((rows_valid + 15) / 16) * 16);
-        bool active = (warp * 32 < rows_valid);
-        float acc[2][16][4];
+        bool active = (warp * 16 < rows_valid);
+        float acc[16][4];
         #pragma unroll
-        for (int m = 0; m < 2; ++m) for (int j = 0; j < 16; ++j) for (int i = 0; i < 4; ++i) acc[m][j][i] = 0.0f;
-        stage_w2_A(0, tid, start, m0, rows_valid, active_rows, K, nbk,
-                   inter_fp4, inter_scale, sA, sSA);
+        for (int j = 0; j < 16; ++j) for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
+        stage_A_w2_bf16(0, tid, start, m0, rows_valid, active_rows, K, inter_bf16, sA);
+        stage_B_packed_64(0, tid, e, n_tile, N, K, nbk, w2_data, sBp0);
+        load_scales_128(0, tid, e, n_tile, N, K, nbk, w2_scale, sSB0);
         cp_commit();
-        stage_w2_B(0, tid, e, n_tile, N, K, nbk, w2_data, w2_scale, sB[0], sSB[0]);
-        cp_commit();
-        for (int stage = 0; stage < n_stages; ++stage) {
-            int cur = stage & 1;
-            if (stage + 1 < n_stages) {
-                int nxt = cur ^ 1;
-                stage_w2_B(stage + 1, tid, e, n_tile, N, K, nbk, w2_data, w2_scale, sB[nxt], sSB[nxt]);
+        cp_wait0();
+        __syncthreads();
+        dequant_B_bf16(tid, sBp0, sSB0, 0, sB);
+        __syncthreads();
+        for (int stage64 = 0; stage64 < n_stages64; ++stage64) {
+            int cur = stage64 & 1;
+            int nxt = cur ^ 1;
+            uint8_t* sBp_nxt = (nxt == 0) ? sBp0 : sBp1;
+            if (stage64 + 1 < n_stages64) {
+                stage_B_packed_64(stage64 + 1, tid, e, n_tile, N, K, nbk, w2_data, sBp_nxt);
+                if (((stage64 + 1) & 1) == 0) {
+                    int next_scale_idx = ((stage64 + 1) >> 1) & 1;
+                    uint8_t* sSB_nxt = (next_scale_idx == 0) ? sSB0 : sSB1;
+                    load_scales_128((stage64 + 1) >> 1, tid, e, n_tile, N, K, nbk, w2_scale, sSB_nxt);
+                }
                 cp_commit();
-                cp_wait1();
-            } else {
-                cp_wait0();
             }
-            __syncthreads();
             if (active) {
                 #pragma unroll
-                for (int kb = 0; kb < 2; ++kb) {
-                    int rb = warp * 32;
-                    const uint8_t* r00 = sA + (rb + groupID) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r01 = sA + (rb + groupID + 8) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r10 = sA + (rb + 16 + groupID) * FP4_SA_STRIDE + kb * 32;
-                    const uint8_t* r11 = sA + (rb + 16 + groupID + 8) * FP4_SA_STRIDE + kb * 32;
-                    uint32_t a0[4], a1[4];
-                    a0[0] = *reinterpret_cast<const uint32_t*>(r00 + tid4 * 4);
-                    a0[1] = *reinterpret_cast<const uint32_t*>(r01 + tid4 * 4);
-                    a0[2] = *reinterpret_cast<const uint32_t*>(r00 + tid4 * 4 + 16);
-                    a0[3] = *reinterpret_cast<const uint32_t*>(r01 + tid4 * 4 + 16);
-                    a1[0] = *reinterpret_cast<const uint32_t*>(r10 + tid4 * 4);
-                    a1[1] = *reinterpret_cast<const uint32_t*>(r11 + tid4 * 4);
-                    a1[2] = *reinterpret_cast<const uint32_t*>(r10 + tid4 * 4 + 16);
-                    a1[3] = *reinterpret_cast<const uint32_t*>(r11 + tid4 * 4 + 16);
-                    uint32_t sfa0 = 0, sfa1 = 0;
-                    if (tid4 == 0) {
-                        sfa0 = *reinterpret_cast<const uint16_t*>(sSA + (rb + groupID) * 4 + kb * 2);
-                        sfa1 = *reinterpret_cast<const uint16_t*>(sSA + (rb + 16 + groupID) * 4 + kb * 2);
-                    } else if (tid4 == 1) {
-                        sfa0 = *reinterpret_cast<const uint16_t*>(sSA + (rb + groupID + 8) * 4 + kb * 2);
-                        sfa1 = *reinterpret_cast<const uint16_t*>(sSA + (rb + 16 + groupID + 8) * 4 + kb * 2);
-                    }
+                for (int ks = 0; ks < 4; ++ks) {
+                    int rb = warp * 16;
+                    const uint8_t* a00 = sA + (rb + groupID) * STRIDE_A + ks * 32 + tid4 * 4;
+                    const uint8_t* a01 = sA + (rb + groupID + 8) * STRIDE_A + ks * 32 + tid4 * 4;
+                    uint32_t a[4];
+                    a[0] = *reinterpret_cast<const uint32_t*>(a00);
+                    a[1] = *reinterpret_cast<const uint32_t*>(a01);
+                    a[2] = *reinterpret_cast<const uint32_t*>(a00 + 16);
+                    a[3] = *reinterpret_cast<const uint32_t*>(a01 + 16);
                     #pragma unroll
                     for (int j = 0; j < 16; ++j) {
                         int col = j * 8 + groupID;
-                        const uint8_t* brow = sB[cur] + col * FP4_SB_STRIDE + kb * 32;
+                        const uint8_t* brow = sB + col * STRIDE_B + ks * 32;
                         uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(brow + tid4 * 4),
                                          *reinterpret_cast<const uint32_t*>(brow + tid4 * 4 + 16)};
-                        uint32_t sfb = (tid4 == 0) ? *reinterpret_cast<const uint16_t*>(sSB[cur] + col * 4 + kb * 2) : 0;
-                        mma_mxf4_1x(acc[0][j], a0, b, sfa0, sfb);
-                        mma_mxf4_1x(acc[1][j], a1, b, sfa1, sfb);
+                        mma_bf16(acc[j], a, b);
                     }
                 }
             }
             __syncthreads();
-            if (stage + 1 < n_stages) {
-                stage_w2_A(stage + 1, tid, start, m0, rows_valid, active_rows, K, nbk,
-                           inter_fp4, inter_scale, sA, sSA);
+            if (stage64 + 1 < n_stages64) {
+                cp_wait0();
+                __syncthreads();
+                int next_scale_idx = ((stage64 + 1) >> 1) & 1;
+                uint8_t* sSB_next_cur = (next_scale_idx == 0) ? sSB0 : sSB1;
+                int next_sub = (stage64 + 1) & 1;
+                dequant_B_bf16(tid, sBp_nxt, sSB_next_cur, next_sub, sB);
+                stage_A_w2_bf16(stage64 + 1, tid, start, m0, rows_valid, active_rows, K, inter_bf16, sA);
                 cp_commit();
+                cp_wait0();
+                __syncthreads();
             }
         }
         if (active) {
-            int rb = warp * 32;
-            #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            int rb = warp * 16;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 int col_base = n_tile * BN + j * 8 + tid4 * 2;
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    int row_local = rb + m * 16 + groupID + 8 * h;
+                    int row_local = rb + groupID + 8 * h;
                     if (row_local < rows_valid) {
                         uint32_t row_global = start + (uint32_t)m0 + (uint32_t)row_local;
                         uint32_t slot = group_slot[row_global];
                         float w = group_weight[row_global];
-                        float v0 = acc[m][j][h * 2] * w;
-                        float v1 = acc[m][j][h * 2 + 1] * w;
-                        if (col_base + 1 < N) {
-                            __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
-                            *reinterpret_cast<uint32_t*>(assign_out + (size_t)slot * N + col_base) = *reinterpret_cast<const uint32_t*>(&b2);
-                        } else if (col_base < N) {
-                            assign_out[(size_t)slot * N + col_base] = f2bf(v0);
-                        }
+                        float v0 = acc[j][h * 2] * w;
+                        float v1 = acc[j][h * 2 + 1] * w;
+                        assign_out[(size_t)slot * N + col_base] = v0;
+                        assign_out[(size_t)slot * N + col_base + 1] = v1;
                     }
                 }
-            }
             }
         }
         __syncthreads();
     }
 }
 
-extern "C" void nc_moe_w1_fp4(
-    const void* quant_latent, const void* quant_latent_scale,
-    const void* group_token, const void* offsets,
+extern "C" void nc_moe_w1_w4a16(
+    const void* latent_bf16, const void* group_token, const void* offsets,
     const void* w1_data, const void* w1_scale,
-    void* inter_fp4, void* inter_scale,
+    void* inter_bf16,
     const void* tile_offsets, void* counter,
     int E, int N, int K, int n_tiles, float clamp_scale, void* stream)
 {
-    moe_w1_fp4_kernel<<<144, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const uint8_t*>(quant_latent), static_cast<const uint8_t*>(quant_latent_scale),
-        static_cast<const uint32_t*>(group_token), static_cast<const uint32_t*>(offsets),
+    static bool attr_set = false;
+    if (!attr_set) {
+        cudaFuncSetAttribute(moe_w1_w4a16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+        attr_set = true;
+    }
+    moe_w1_w4a16_kernel<<<96, THREADS, SMEM_BYTES, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(latent_bf16), static_cast<const uint32_t*>(group_token),
+        static_cast<const uint32_t*>(offsets),
         static_cast<const uint8_t*>(w1_data), static_cast<const uint8_t*>(w1_scale),
-        static_cast<uint8_t*>(inter_fp4), static_cast<uint8_t*>(inter_scale),
+        static_cast<uint8_t*>(inter_bf16),
         static_cast<const uint32_t*>(tile_offsets), static_cast<uint32_t*>(counter),
         E, N, K, n_tiles, clamp_scale);
 }
-extern "C" void nc_moe_w2_fp4(
-    const void* inter_fp4, const void* inter_scale,
+
+extern "C" void nc_moe_w2_w4a16(
+    const void* inter_bf16,
     const void* w2_data, const void* w2_scale,
     const void* group_weight, const void* group_slot, const void* offsets,
     void* assign_out,
     const void* tile_offsets, void* counter,
     int E, int N, int K, int n_tiles, void* stream)
 {
-    moe_w2_fp4_kernel<<<144, THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const uint8_t*>(inter_fp4), static_cast<const uint8_t*>(inter_scale),
+    static bool attr_set = false;
+    if (!attr_set) {
+        cudaFuncSetAttribute(moe_w2_w4a16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+        attr_set = true;
+    }
+    moe_w2_w4a16_kernel<<<96, THREADS, SMEM_BYTES, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint8_t*>(inter_bf16),
         static_cast<const uint8_t*>(w2_data), static_cast<const uint8_t*>(w2_scale),
         static_cast<const float*>(group_weight), static_cast<const uint32_t*>(group_slot),
         static_cast<const uint32_t*>(offsets),
-        static_cast<bf16*>(assign_out),
+        static_cast<float*>(assign_out),
         static_cast<const uint32_t*>(tile_offsets), static_cast<uint32_t*>(counter),
         E, N, K, n_tiles);
 }

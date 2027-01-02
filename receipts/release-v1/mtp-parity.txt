@@ -1,4 +1,4 @@
-loaded weights in 18.41s
+loaded weights in 19.77s
 short_capital: match=True steps=1 emitted=1 got_len=2 ref_len=2 got=[65852, 2] ref=[65852, 2]
 short_planet: match=True steps=1 emitted=2 got_len=3 ref_len=3 got=[1074, 44275, 2] ref=[1074, 44275, 2]
 coding_add: match=True steps=5 emitted=17 got_len=17 ref_len=17 got=[2219, 33852, 1010, 2884, 2867, 6644, 1044, 1308, 3620, 1284, 1919, 1263] ref=[2219, 33852, 1010, 2884, 2867, 6644, 1044, 1308, 3620, 1284, 1919, 1263]

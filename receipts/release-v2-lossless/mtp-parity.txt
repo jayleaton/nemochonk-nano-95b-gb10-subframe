@@ -1,0 +1,10 @@
+loaded weights in 28.55s
+short_capital: match=True steps=1 emitted=1 got_len=2 ref_len=2 got=[65852, 2] ref=[65852, 2]
+short_planet: match=True steps=1 emitted=2 got_len=3 ref_len=3 got=[1074, 44275, 2] ref=[1074, 44275, 2]
+coding_add: match=True steps=5 emitted=17 got_len=17 ref_len=17 got=[2219, 33852, 1010, 2884, 2867, 6644, 1044, 1308, 3620, 1284, 1919, 1263] ref=[2219, 33852, 1010, 2884, 2867, 6644, 1044, 1308, 3620, 1284, 1919, 1263]
+coding_fib: match=True steps=18 emitted=60 got_len=60 ref_len=60 got=[2219, 33852, 1010, 2884, 17973, 4444, 3620, 1284, 1784, 1309, 1453, 1032] ref=[2219, 33852, 1010, 2884, 17973, 4444, 3620, 1284, 1784, 1309, 1453, 1032]
+math_arith: match=True steps=1 emitted=1 got_len=2 ref_len=2 got=[32536, 2] ref=[32536, 2]
+math_linear: match=True steps=1 emitted=2 got_len=2 ref_len=2 got=[1052, 2] ref=[1052, 2]
+multi_turn_name: match=True steps=1 emitted=1 got_len=2 ref_len=2 got=[145040, 2] ref=[145040, 2]
+multi_turn_apples: match=True steps=1 emitted=2 got_len=2 ref_len=2 got=[1053, 2] ref=[1053, 2]
+ALL_MTP_PARITY_OK True (8/8)

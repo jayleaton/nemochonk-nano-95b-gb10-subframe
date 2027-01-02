@@ -16,4 +16,6 @@ host = "127.0.0.1"
 port = 8080
 max_batch_size = 8
 max_context_tokens = 32768
+prefill_chunk_cold = 8192
+prefill_chunk_mixed = 8192
 allow_reload = false

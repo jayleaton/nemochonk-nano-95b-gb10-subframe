@@ -3,6 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 SUBFRAME_REPO="${SUBFRAME_REPO:-https://github.com/jayleaton/subframe}"
+# Standard build/serve pins SubFrame bacc93dee20f7613695ee3f79427a5ff0659ab1f.
+# scripts/rc-gate.sh requires jayleaton/subframe with PR #71 + PR #72 merged
+# (combined commit 5348d367829d2540d5a0421d50228bfb772c5772) because bacc93d's
+# kl-eval lacks --release-matrix and --precision-matrix. Point SUBFRAME_DIR or
+# SUBFRAME_BIN at an RC-capable build when running scripts/rc-gate.sh.
 SUBFRAME_REF="${SUBFRAME_REF:-bacc93dee20f7613695ee3f79427a5ff0659ab1f}"
 SUBFRAME_DIR="${SUBFRAME_DIR:-../subframe}"
 ZIG="${ZIG:-zig}"
@@ -31,3 +36,4 @@ echo "building libnemochonk_nano_subframe.so (Zig + CUDA sm_${SM}) ..."
 make ZIG="$ZIG" NVCC="$NVCC" SM="$SM" OPTIMIZE="$OPTIMIZE"
 
 echo "done: $SUBFRAME_DIR/target/release/subframe and ./libnemochonk_nano_subframe.so"
+echo "note: standard build/serve uses SubFrame bacc93d; scripts/rc-gate.sh requires PR #71 + PR #72 (combined commit 5348d367)."

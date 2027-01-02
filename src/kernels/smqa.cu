@@ -1,3 +1,8 @@
+// Modified for SubFrame.
+// Small low-level quantization/scaling helpers in this file are adapted from
+// MiaAI-Lab/NemoChonk-Engine (Apache-2.0),
+// https://github.com/MiaAI-Lab/NemoChonk-Engine.
+// See the NOTICE file for attribution.
 #include "common.cuh"
 
 __device__ __forceinline__ int64_t idx_row_off(int layer, int pos, int max_seq_len) {
@@ -221,6 +226,12 @@ __global__ void select_topk_radix_kernel(
     __shared__ uint32_t write_cnt_gt;
     __shared__ uint32_t write_cnt_eq;
     __shared__ int32_t tmp_eq[2048];
+    __shared__ uint32_t s_gt_warp[8];
+    __shared__ uint32_t s_eq_warp[8];
+    __shared__ uint32_t s_gt_off[8];
+    __shared__ uint32_t s_eq_off[8];
+    __shared__ uint32_t s_gt_total;
+    __shared__ uint32_t s_eq_total;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -283,23 +294,65 @@ __global__ void select_topk_radix_kernel(
         __syncthreads();
     }
     uint32_t thresh = prefix_bits;
-    if (tid == 0) { write_cnt_gt = 0u; write_cnt_eq = 0u; }
-    __syncthreads();
-    for (int j = tid; j < valid_len; j += blockDim.x) {
+    // Deterministic compaction: contiguous j ranges per thread, prefix-summed ranks.
+    int chunk = (valid_len + blockDim.x - 1) / blockDim.x;
+    int j0 = tid * chunk;
+    int j1 = j0 + chunk;
+    if (j1 > valid_len) j1 = valid_len;
+    uint32_t my_gt = 0u;
+    uint32_t my_eq = 0u;
+    for (int j = j0; j < j1; ++j) {
         uint32_t ord = float_to_ord(row[j]);
-        if (ord > thresh) {
-            uint32_t pos = atomicAdd(&write_cnt_gt, 1u);
-            if (pos < static_cast<uint32_t>(topk)) dst[pos] = j;
-        } else if (ord == thresh) {
-            uint32_t pos = atomicAdd(&write_cnt_eq, 1u);
-            if (pos < static_cast<uint32_t>(topk)) tmp_eq[pos] = j;
+        if (ord > thresh) ++my_gt;
+        else if (ord == thresh) ++my_eq;
+    }
+    uint32_t gt_inc = my_gt;
+    uint32_t eq_inc = my_eq;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t vg = __shfl_up_sync(0xffffffffu, gt_inc, off);
+        uint32_t ve = __shfl_up_sync(0xffffffffu, eq_inc, off);
+        if (lane >= off) { gt_inc += vg; eq_inc += ve; }
+    }
+    if (lane == 31) {
+        s_gt_warp[warp] = gt_inc;
+        s_eq_warp[warp] = eq_inc;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wg = (lane < 8) ? s_gt_warp[lane] : 0u;
+        uint32_t we = (lane < 8) ? s_eq_warp[lane] : 0u;
+        uint32_t wgi = wg;
+        uint32_t wei = we;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            uint32_t vg = __shfl_up_sync(0xffffffffu, wgi, off);
+            uint32_t ve = __shfl_up_sync(0xffffffffu, wei, off);
+            if (lane >= off) { wgi += vg; wei += ve; }
+        }
+        if (lane < 8) {
+            s_gt_off[lane] = wgi - wg;
+            s_eq_off[lane] = wei - we;
+        }
+        if (lane == 7) {
+            s_gt_total = wgi;
+            s_eq_total = wei;
         }
     }
     __syncthreads();
-    uint32_t cnt_gt = write_cnt_gt;
+    uint32_t gt_pos = s_gt_off[warp] + (gt_inc - my_gt);
+    uint32_t eq_pos = s_eq_off[warp] + (eq_inc - my_eq);
+    uint32_t cnt_gt = s_gt_total;
     uint32_t need_eq = (cnt_gt < static_cast<uint32_t>(topk)) ? (static_cast<uint32_t>(topk) - cnt_gt) : 0u;
-    for (uint32_t i = tid; i < need_eq; i += blockDim.x) {
-        dst[cnt_gt + i] = tmp_eq[i];
+    for (int j = j0; j < j1; ++j) {
+        uint32_t ord = float_to_ord(row[j]);
+        if (ord > thresh) {
+            if (gt_pos < static_cast<uint32_t>(topk)) dst[gt_pos] = j;
+            ++gt_pos;
+        } else if (ord == thresh) {
+            if (eq_pos < need_eq) dst[cnt_gt + eq_pos] = j;
+            ++eq_pos;
+        }
     }
 }
 
@@ -495,6 +548,12 @@ __global__ void select_topk_radix_fp16_kernel(
     __shared__ uint32_t write_cnt_gt;
     __shared__ uint32_t write_cnt_eq;
     __shared__ int32_t tmp_eq[2048];
+    __shared__ uint32_t s_gt_warp[8];
+    __shared__ uint32_t s_eq_warp[8];
+    __shared__ uint32_t s_gt_off[8];
+    __shared__ uint32_t s_eq_off[8];
+    __shared__ uint32_t s_gt_total;
+    __shared__ uint32_t s_eq_total;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -557,23 +616,65 @@ __global__ void select_topk_radix_fp16_kernel(
         __syncthreads();
     }
     uint32_t thresh = prefix_bits;
-    if (tid == 0) { write_cnt_gt = 0u; write_cnt_eq = 0u; }
-    __syncthreads();
-    for (int j = tid; j < valid_len; j += blockDim.x) {
+    // Deterministic compaction: contiguous j ranges per thread, prefix-summed ranks.
+    int chunk = (valid_len + blockDim.x - 1) / blockDim.x;
+    int j0 = tid * chunk;
+    int j1 = j0 + chunk;
+    if (j1 > valid_len) j1 = valid_len;
+    uint32_t my_gt = 0u;
+    uint32_t my_eq = 0u;
+    for (int j = j0; j < j1; ++j) {
         uint32_t ord = float_to_ord(__half2float(row[j]));
-        if (ord > thresh) {
-            uint32_t pos = atomicAdd(&write_cnt_gt, 1u);
-            if (pos < static_cast<uint32_t>(topk)) dst[pos] = j;
-        } else if (ord == thresh) {
-            uint32_t pos = atomicAdd(&write_cnt_eq, 1u);
-            if (pos < static_cast<uint32_t>(topk)) tmp_eq[pos] = j;
+        if (ord > thresh) ++my_gt;
+        else if (ord == thresh) ++my_eq;
+    }
+    uint32_t gt_inc = my_gt;
+    uint32_t eq_inc = my_eq;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        uint32_t vg = __shfl_up_sync(0xffffffffu, gt_inc, off);
+        uint32_t ve = __shfl_up_sync(0xffffffffu, eq_inc, off);
+        if (lane >= off) { gt_inc += vg; eq_inc += ve; }
+    }
+    if (lane == 31) {
+        s_gt_warp[warp] = gt_inc;
+        s_eq_warp[warp] = eq_inc;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wg = (lane < 8) ? s_gt_warp[lane] : 0u;
+        uint32_t we = (lane < 8) ? s_eq_warp[lane] : 0u;
+        uint32_t wgi = wg;
+        uint32_t wei = we;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            uint32_t vg = __shfl_up_sync(0xffffffffu, wgi, off);
+            uint32_t ve = __shfl_up_sync(0xffffffffu, wei, off);
+            if (lane >= off) { wgi += vg; wei += ve; }
+        }
+        if (lane < 8) {
+            s_gt_off[lane] = wgi - wg;
+            s_eq_off[lane] = wei - we;
+        }
+        if (lane == 7) {
+            s_gt_total = wgi;
+            s_eq_total = wei;
         }
     }
     __syncthreads();
-    uint32_t cnt_gt = write_cnt_gt;
+    uint32_t gt_pos = s_gt_off[warp] + (gt_inc - my_gt);
+    uint32_t eq_pos = s_eq_off[warp] + (eq_inc - my_eq);
+    uint32_t cnt_gt = s_gt_total;
     uint32_t need_eq = (cnt_gt < static_cast<uint32_t>(topk)) ? (static_cast<uint32_t>(topk) - cnt_gt) : 0u;
-    for (uint32_t i = tid; i < need_eq; i += blockDim.x) {
-        dst[cnt_gt + i] = tmp_eq[i];
+    for (int j = j0; j < j1; ++j) {
+        uint32_t ord = float_to_ord(__half2float(row[j]));
+        if (ord > thresh) {
+            if (gt_pos < static_cast<uint32_t>(topk)) dst[gt_pos] = j;
+            ++gt_pos;
+        } else if (ord == thresh) {
+            if (eq_pos < need_eq) dst[cnt_gt + eq_pos] = j;
+            ++eq_pos;
+        }
     }
 }
 
