@@ -1,259 +1,328 @@
 {
- "schema": 1,
- "kind": "gate",
- "testkit": "0.1.0",
- "kit": "subframe-0.1",
- "dev": false,
- "recipe": "nemochonk-nano-95b-a7b-subframe",
- "machine": {
-  "gpu_sku": "GB10",
-  "gpu_count": 1,
-  "card_topology": "single"
- },
- "written": "2027-01-01T23:00:10Z",
- "mock": false,
- "release_candidate": true,
- "results": [
-  {
-   "gate": "hashes",
-   "passed": true,
-   "line": "6/6 equal; red with every seed moved",
-   "skipped": false,
-   "seconds": 7.0796459428966045,
-   "metrics": {}
+  "schema": 1,
+  "kind": "gate",
+  "testkit": "0.1.0",
+  "kit": "subframe-0.1",
+  "dev": false,
+  "recipe": "nemochonk-nano-95b-a7b-subframe",
+  "machine": {
+    "gpu_sku": "GB10",
+    "gpu_count": 1,
+    "card_topology": "single"
   },
-  {
-   "gate": "cache_parity",
-   "passed": true,
-   "line": "resumed == fresh (345cb31617a0, cached 220 tokens)",
-   "skipped": false,
-   "seconds": 1.749529608990997,
-   "metrics": {}
-  },
-  {
-   "gate": "long_context",
-   "passed": true,
-   "line": "8192 (f262ac234f62)",
-   "skipped": false,
-   "seconds": 3.1966098661068827,
-   "metrics": {}
-  },
-  {
-   "gate": "nondeterminism",
-   "passed": true,
-   "line": "16 copies of fibonacci-raw (up to 16 open at once); one output per mode",
-   "skipped": false,
-   "seconds": 4.229253018973395,
-   "metrics": {}
-  },
-  {
-   "gate": "canary",
-   "passed": true,
-   "line": "3/3 probes",
-   "skipped": false,
-   "seconds": 5.881125256186351,
-   "metrics": {}
-  },
-  {
-   "gate": "mmlu",
-   "passed": true,
-   "line": "181/200 right (0.905, bar 0.7)",
-   "skipped": false,
-   "seconds": 381.09780846815556,
-   "metrics": {
-    "right": 181,
-    "total": 200
-   }
-  },
-  {
-   "gate": "grounded",
-   "passed": true,
-   "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
-   "skipped": false,
-   "seconds": 24.13812348502688,
-   "metrics": {
-    "right": 17,
-    "fabricated": 0,
-    "abstained": 0,
-    "answerable": 17,
-    "unanswerable": 13
-   }
-  },
-  {
-   "gate": "tools",
-   "passed": true,
-   "line": "8/8 chains",
-   "skipped": false,
-   "seconds": 49.934655896853656,
-   "metrics": {
-    "passed": 8,
-    "chains": 8
-   }
-  },
-  {
-   "gate": "readiness",
-   "passed": true,
-   "line": "3/3 checks",
-   "skipped": false,
-   "seconds": 88.27437428897247,
-   "metrics": {
-    "passed": 3,
-    "total": 3
-   }
-  },
-  {
-   "gate": "image_prefix_cache",
-   "passed": true,
-   "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=4854 (3.65s)",
-   "skipped": false,
-   "seconds": 3.64526438806206,
-   "metrics": {
-    "mode": "text_only_fail_closed",
-    "vision_supported": false,
-    "img_cached_tokens": null,
-    "post_text_cached_tokens": 4854
-   }
-  },
-  {
-   "gate": "cold_warm",
-   "passed": true,
-   "line": "cold_ttft=0.9791s warm_ttft=0.2667s speedup=3.671x warm_cached=3144 warm_decode=44.12 tok/s",
-   "skipped": false,
-   "seconds": 3.538426793878898,
-   "metrics": {
-    "cold_ttft_s": 0.9791,
-    "warm_ttft_s": 0.2667,
-    "ttft_speedup_x": 3.671,
-    "warm_cached_tokens": 3144,
-    "warm_decode_tps": 44.12
-   }
-  },
-  {
-   "gate": "coding_acceptance",
-   "passed": true,
-   "line": "4/4 gates",
-   "skipped": false,
-   "seconds": 35.957032115897164,
-   "metrics": {
-    "passed": 4,
-    "total": 4
-   }
-  },
-  {
-   "gate": "kl_eval",
-   "passed": true,
-   "line": "verdict=PRECISION_MATCHED, mean_kl=0.00277 (<= 0.05000), peak_kl=0.03291 (<= 0.50000), tokens=2560",
-   "skipped": false,
-   "seconds": 0.0007007759995758533,
-   "metrics": {
-    "verdict": "PRECISION_MATCHED",
-    "release_candidate": true,
-    "mean_kl": 0.002771,
-    "p99_kl": 0.024794,
-    "peak_kl": 0.032908,
-    "tokens_compared": 2560,
-    "top1_match_rate": 0.980469,
-    "regimes": {
-     "decode": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "prefill_m7": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "prefill_m8": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027457,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "prefill_m9": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027457,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "prefill": {
-      "mean_kl": 0.002771,
-      "peak_kl": 0.032908,
-      "p99_kl": 0.024794,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "batched_decode_c2": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "batched_decode_c4": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "batched_decode": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027457,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "verify": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     },
-     "mtp": {
-      "mean_kl": 0.002235,
-      "peak_kl": 0.027456,
-      "p99_kl": 0.017159,
-      "tokens_compared": 256,
-      "top1_match_rate": 0.980469,
-      "top_k": 64
-     }
+  "written": "2027-01-02T00:01:40Z",
+  "mock": false,
+  "release_candidate": true,
+  "results": [
+    {
+      "gate": "hashes",
+      "passed": true,
+      "line": "6/6 equal; red with every seed moved",
+      "skipped": false,
+      "seconds": 7.117895195027813,
+      "metrics": {}
     },
-    "backend": "cuda"
-   }
+    {
+      "gate": "cache_parity",
+      "passed": true,
+      "line": "resumed == fresh (345cb31617a0, cached 219 tokens)",
+      "skipped": false,
+      "seconds": 2.0097420141100883,
+      "metrics": {}
+    },
+    {
+      "gate": "long_context",
+      "passed": true,
+      "line": "8192 (f262ac234f62)",
+      "skipped": false,
+      "seconds": 3.202972101047635,
+      "metrics": {}
+    },
+    {
+      "gate": "nondeterminism",
+      "passed": true,
+      "line": "16 copies of fibonacci-raw (up to 16 open at once); one output per mode",
+      "skipped": false,
+      "seconds": 4.367818644968793,
+      "metrics": {}
+    },
+    {
+      "gate": "canary",
+      "passed": true,
+      "line": "3/3 probes",
+      "skipped": false,
+      "seconds": 5.173418183811009,
+      "metrics": {}
+    },
+    {
+      "gate": "mmlu",
+      "passed": true,
+      "line": "181/200 right (0.905, bar 0.7)",
+      "skipped": false,
+      "seconds": 381.2069135638885,
+      "metrics": {
+        "right": 181,
+        "total": 200
+      }
+    },
+    {
+      "gate": "grounded",
+      "passed": true,
+      "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+      "skipped": false,
+      "seconds": 24.301969859050587,
+      "metrics": {
+        "right": 17,
+        "fabricated": 0,
+        "abstained": 0,
+        "answerable": 17,
+        "unanswerable": 13
+      }
+    },
+    {
+      "gate": "tools",
+      "passed": true,
+      "line": "8/8 chains",
+      "skipped": false,
+      "seconds": 49.73624666407704,
+      "metrics": {
+        "passed": 8,
+        "chains": 8
+      }
+    },
+    {
+      "gate": "readiness",
+      "passed": true,
+      "line": "3/3 checks",
+      "skipped": false,
+      "seconds": 88.2130680619739,
+      "metrics": {
+        "passed": 3,
+        "total": 3
+      }
+    },
+    {
+      "gate": "image_prefix_cache",
+      "passed": true,
+      "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=4858 (3.56s)",
+      "skipped": false,
+      "seconds": 3.5592062000650913,
+      "metrics": {
+        "mode": "text_only_fail_closed",
+        "vision_supported": false,
+        "img_cached_tokens": null,
+        "post_text_cached_tokens": 4858
+      }
+    },
+    {
+      "gate": "cold_warm",
+      "passed": true,
+      "line": "cold_ttft=0.9817s warm_ttft=0.2681s speedup=3.662x warm_cached=3144 warm_decode=47.47 tok/s",
+      "skipped": false,
+      "seconds": 3.4298179380130023,
+      "metrics": {
+        "cold_ttft_s": 0.9817,
+        "warm_ttft_s": 0.2681,
+        "ttft_speedup_x": 3.662,
+        "warm_cached_tokens": 3144,
+        "warm_decode_tps": 47.47
+      }
+    },
+    {
+      "gate": "coding_acceptance",
+      "passed": true,
+      "line": "4/4 gates",
+      "skipped": false,
+      "seconds": 36.04545146902092,
+      "metrics": {
+        "passed": 4,
+        "total": 4
+      }
+    },
+    {
+      "gate": "kl_eval",
+      "passed": true,
+      "line": "verdict=PRECISION_MATCHED, mean_kl=0.00277 (<= 0.05000), peak_kl=0.03291 (<= 0.50000), tokens=2560",
+      "skipped": false,
+      "seconds": 0.0007857200689613819,
+      "metrics": {
+        "verdict": "PRECISION_MATCHED",
+        "release_candidate": true,
+        "mean_kl": 0.002771,
+        "p99_kl": 0.024794,
+        "peak_kl": 0.032908,
+        "tokens_compared": 2560,
+        "top1_match_rate": 0.980469,
+        "regimes": {
+          "decode": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "prefill_m7": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "prefill_m8": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027457,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "prefill_m9": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027457,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "prefill": {
+            "mean_kl": 0.002771,
+            "peak_kl": 0.032908,
+            "p99_kl": 0.024794,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "batched_decode_c2": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "batched_decode_c4": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "batched_decode": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027457,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "verify": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          },
+          "mtp": {
+            "mean_kl": 0.002235,
+            "peak_kl": 0.027456,
+            "p99_kl": 0.017159,
+            "tokens_compared": 256,
+            "top1_match_rate": 0.980469,
+            "top_k": 64
+          }
+        },
+        "backend": "cuda"
+      }
+    }
+  ],
+  "passed": true,
+  "requested": [
+    "hashes",
+    "cache_parity",
+    "long_context",
+    "nondeterminism",
+    "canary",
+    "mmlu",
+    "grounded",
+    "tools",
+    "readiness",
+    "image_prefix_cache",
+    "cold_warm",
+    "coding_acceptance",
+    "kl_eval"
+  ],
+  "kl_verdict": "PRECISION_MATCHED",
+  "binding": {
+    "binary_sha256": "551cfa0db661679e5f026a4c8d0be8c255789e27c937f7204f234b55fd260eba",
+    "precision_matrix_sha256": "cdb52d093847d71846da8171283dc647e2acd98ac8f4c56e49f3b9b52882f063",
+    "precision_matrix": [
+      {
+        "op": "dense_shared_trunk_weights",
+        "regime": "*",
+        "reference_precision": "MXFP8 weights / BF16 activations",
+        "candidate_precision": "MXFP8 weights / BF16 activations",
+        "reference_weights": "MXFP8",
+        "candidate_weights": "MXFP8",
+        "reference_activations": "BF16",
+        "candidate_activations": "BF16",
+        "reference_accumulation": "FP32",
+        "candidate_accumulation": "FP32",
+        "verdict": "PRECISION_MATCHED"
+      },
+      {
+        "op": "routed_experts_moe",
+        "regime": "*",
+        "reference_precision": "MXFP4 weights / BF16 activations",
+        "candidate_precision": "MXFP4 weights / BF16 activations",
+        "reference_weights": "MXFP4",
+        "candidate_weights": "MXFP4",
+        "reference_activations": "BF16",
+        "candidate_activations": "BF16",
+        "reference_accumulation": "FP32",
+        "candidate_accumulation": "FP32",
+        "verdict": "PRECISION_MATCHED"
+      },
+      {
+        "op": "lm_head",
+        "regime": "*",
+        "reference_precision": "MXFP8 weights / BF16 activations",
+        "candidate_precision": "MXFP8 weights / BF16 activations",
+        "reference_weights": "MXFP8",
+        "candidate_weights": "MXFP8",
+        "reference_activations": "BF16",
+        "candidate_activations": "BF16",
+        "reference_accumulation": "FP32",
+        "candidate_accumulation": "FP32",
+        "verdict": "PRECISION_MATCHED"
+      },
+      {
+        "op": "mtp_layer",
+        "regime": "mtp",
+        "reference_precision": "MXFP8/MXFP4 weights / BF16 activations",
+        "candidate_precision": "MXFP8/MXFP4 weights / BF16 activations",
+        "reference_weights": "MXFP8/MXFP4",
+        "candidate_weights": "MXFP8/MXFP4",
+        "reference_activations": "BF16",
+        "candidate_activations": "BF16",
+        "reference_accumulation": "FP32",
+        "candidate_accumulation": "FP32",
+        "verdict": "PRECISION_MATCHED"
+      },
+      {
+        "op": "kv_cache_and_recurrent_state",
+        "regime": "*",
+        "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+        "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+        "reference_kv": "FP8 E4M3 (scaled)",
+        "candidate_kv": "FP8 E4M3 (scaled)",
+        "reference_accumulation": "FP32",
+        "candidate_accumulation": "FP32",
+        "verdict": "PRECISION_MATCHED"
+      }
+    ]
   }
- ],
- "passed": true,
- "requested": [
-  "hashes",
-  "cache_parity",
-  "long_context",
-  "nondeterminism",
-  "canary",
-  "mmlu",
-  "grounded",
-  "tools",
-  "readiness",
-  "image_prefix_cache",
-  "cold_warm",
-  "coding_acceptance",
-  "kl_eval"
- ],
- "kl_verdict": "PRECISION_MATCHED"
 }

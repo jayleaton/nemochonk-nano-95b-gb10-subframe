@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "release": "release/v2-lossless",
+  "taxonomy_verdict": "PRECISION_MATCHED",
+  "code_commit_sha": "800ee6d877adaa6a1aa5e5a4815455b22a10a5c9",
+  "binary_sha256": "551cfa0db661679e5f026a4c8d0be8c255789e27c937f7204f234b55fd260eba",
+  "subframe_runner_commit": "5348d367829d2540d5a0421d50228bfb772c5772",
+  "subframe_runner_prs": [
+    "#71",
+    "#72"
+  ],
+  "receipts": {
+    "bench-decode-decode-c1.json": "8be30e51f650ec1f26ae36ee225fe22d399d9e65db88af19d19a4f155d8ebe63",
+    "bench-decode-decode-c2.json": "8107cb197e6ad44efcb62fe491a668c610cd437ca33a5f597ff98b7586e9fbd9",
+    "bench-decode-decode-c4.json": "7ebf5c7360db88b1c651d66ce25822c3f34d1c8a2e1ba06f47bf5211873dbfd9",
+    "bench-decode-decode-c8.json": "2dea9a7796c516479cec06c25b552702602aa73365ef78b64af0d76d2fdae6db",
+    "bench-decode-mtp-c1.json": "414ed16703368ac3314df0c2a0820ba20c993756b10668104474ba5230532ddc",
+    "bench-decode-mtp-c2.json": "e569b46399ae21d9960b6e13d00139e78c887c9d020aefc9beaff0eb0020079f",
+    "bench-decode-mtp-c4.json": "2eb9cfc8edb48e9e545dbd58cdecdcab0f064653674c8491bfe832081e590c5c",
+    "bench-decode-mtp-c8.json": "42416de917f889e72423406ec8cefd8dd7d1d2227935c09397380266020cb193",
+    "bench-prefill-all.json": "e951f806c935c7c1770d6c4864d930437bf1a6f746a59d59cb98212b86cb9719",
+    "bench_decode_rc.json": "13bd44fcafbcbe71a393476c8f43ccee751d89481910d9a770f37c13ac49aa35",
+    "check-abi.json": "7b4a3d58a21ee487119ae1e2f94b009a281d6a854a9752fb819a0e7bc0ab3727",
+    "cold-warm.json": "9bc0145514d56742e48990915e91f9a549e9bfae797db53dcc9f3cccb87dfd5e",
+    "cross-engine-kl-vs-mia-track-a.json": "a4c1e602bdd5924d45f526243cde0efc42de1955597ed61b292eb5a6b88dd3ba",
+    "gate_rc.json": "a16680d76d5ed07084c5bf33241bf7519981b7283f1bef2c3be5999607382721",
+    "gates/hashes.json": "381352701f301c2fc4635d57c570ed85b878fbeb0145e93eac0fd485d1e4a294",
+    "greedy-parity.txt": "41489f78ed524c420761ce23d39c3ec38eb0345e761172679633ffaac9bf8d76",
+    "kl_rc_receipt.json": "a3626cd78bd2e80ce5bfbf2cbac394032c66aea72c82ef7953775223097a4459",
+    "mia_ref_logits.json": "a58302af4ab6e59506c8d4dcc3723db11e0f3fd92a620a268c055d103a20050d",
+    "mtp-parity.txt": "79eadbd508267aee8b4ea952bf02510eb92aa011b9f571fe550e7d86e672b4a5",
+    "precision-matrix.json": "cdb52d093847d71846da8171283dc647e2acd98ac8f4c56e49f3b9b52882f063",
+    "tokens.json": "fd5e520348d7f0be6f4dec540d48da524b243a856c5de3227961d8fbfcacbe15",
+    "tokens.txt": "8413d029654adc5807837597b2c16a7af0c8d625f0dbd9960fa18621453d37f2"
+  }
+}

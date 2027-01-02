@@ -10,9 +10,9 @@ Support my work here: https://buymeacoffee.com/jayleaton
 
 **Powered by [SubFrame](https://github.com/jayleaton/subframe) ([subframe.sh](https://subframe.sh)) — Zig + CUDA (sm_121a) standalone model core.**
 
-An original Zig SubFrame core (`sf_core_export_v1`, `SfCoreVtableV1`) and custom CUDA kernels for **mistralai/NemoChonk-Nano-95B-A7B-Preview**. The reference engine was used as a technical reference for model architecture, tensor naming/weight layout, math/config details, and benchmark targets. Low-level quantization/attention helper patterns and the PCA-256 LM-head shortlist concept are attributed to MiaAI-Lab under Apache-2.0; see `NOTICE`.
+An original SubFrame-native Zig + CUDA implementation (`sf_core_export_v1`, `SfCoreVtableV1`) for **mistralai/NemoChonk-Nano-95B-A7B-Preview**, with small low-level CUDA quantization/scaling helpers adapted from `MiaAI-Lab/NemoChonk-Engine` (Apache-2.0), attributed in `NOTICE` and file headers. The reference engine was used as a technical reference for model architecture, tensor naming/weight layout, math/config details, and benchmark targets. The PCA-256 LM-head shortlist concept is also attributed to MiaAI-Lab under Apache-2.0; see `NOTICE`.
 
-Target hardware: **1× NVIDIA DGX Spark (GB10, sm_121a, 128 GB)**, CUDA 13.2, Zig 0.17.0, SubFrame pinned to `bacc93dee20f7613695ee3f79427a5ff0659ab1f`.
+Target hardware: **1× NVIDIA DGX Spark (GB10, sm_121a, 128 GB)**, CUDA 13.2, Zig 0.17.0. Standard build/serve pins SubFrame `bacc93dee20f7613695ee3f79427a5ff0659ab1f`; `scripts/rc-gate.sh` requires `jayleaton/subframe` with PR #71 + PR #72 merged (combined commit `5348d367829d2540d5a0421d50228bfb772c5772`) because `bacc93d`'s `kl-eval` lacks `--release-matrix` and `--precision-matrix`.
 
 ## Headline Numbers
 
@@ -23,42 +23,42 @@ All numbers below are measured from the final merged `libnemochonk_nano_subframe
 | Mode | Batch | tok/s | step ms | mean tok/slot-step |
 |---|---:|---:|---:|---:|
 | plain decode | 1 | 37.02 | 27.01 | 1.000 |
-| plain decode | 2 | 70.60 | 28.33 | 1.000 |
-| plain decode | 4 | 128.97 | 31.01 | 1.000 |
-| plain decode | 8 | 166.01 | 48.19 | 1.000 |
-| MTP=3 | 1 | 107.27 | 36.71 | 3.9375 |
-| MTP=3 | 2 | 146.16 | 53.88 | 3.9375 |
-| MTP=3 | 4 | 175.65 | 89.67 | 3.9375 |
-| MTP=3 | 8 | 348.50 | 83.21 | 3.625 |
+| plain decode | 2 | 71.01 | 28.16 | 1.000 |
+| plain decode | 4 | 128.92 | 31.03 | 1.000 |
+| plain decode | 8 | 165.98 | 48.20 | 1.000 |
+| MTP=3 | 1 | 106.32 | 37.03 | 3.9375 |
+| MTP=3 | 2 | 146.01 | 53.93 | 3.9375 |
+| MTP=3 | 4 | 175.68 | 89.65 | 3.9375 |
+| MTP=3 | 8 | 348.48 | 83.22 | 3.625 |
 
-**Plain decode vs GB10 DRAM roof:** `37.02 tok/s` at batch 1 is **77.3%** of the theoretical weight-bound ceiling (`47.9 tok/s`, calculated from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `107.27 tok/s`, **56.0%** of the theoretical ideal full-accept MTP3 ceiling (`191.5 tok/s`, calculated from the same measured bandwidth). These are theoretical ceilings, not measured engine throughput.
+**Plain decode vs GB10 DRAM roof:** `37.02 tok/s` at batch 1 is **77.3%** of the theoretical weight-bound ceiling (`47.9 tok/s`, calculated from the measured `260.3 GB/s` DRAM read bandwidth and `5.436 GB` per-token traffic including LM head). MTP=3 at batch 1 reaches `106.32 tok/s`, **55.5%** of the theoretical ideal full-accept MTP3 ceiling (`191.5 tok/s`, calculated from the same measured bandwidth). These are theoretical ceilings, not measured engine throughput.
 
 ### In-process prefill (chunked, `--prefill-chunk 32768`)
 
 | Prompt tokens | tok/s | TTFT ms | MiaAI-Lab v1.1 tok/s | Delta vs Mia v1.1 |
 |---:|---:|---:|---:|---:|
-| 2,048 | 2,887.82 | 709.2 | n/a | n/a |
-| 4,096 | 3,525.85 | 1,161.7 | 5,464.0 | -35.5% |
-| 8,192 | 3,975.01 | 2,060.9 | 5,739.3 | -30.7% |
-| 16,384 | 4,166.94 | 3,931.9 | 5,420.3 | -23.1% |
-| 32,768 | 4,205.02 | 7,792.6 | 5,612.5 | -25.1% |
-| 65,536 | 3,967.86 | 16,516.7 | 5,175.6 | -23.3% |
-| 131,072 | 3,451.55 | 37,974.8 | 5,057.1 | -31.7% |
-| 262,144 | 2,719.51 | 96,393.9 | 4,852.5 | -44.0% |
+| 2,048 | 2,877.89 | 711.6 | n/a | n/a |
+| 4,096 | 3,522.35 | 1,162.9 | 5,464.0 | -35.5% |
+| 8,192 | 3,994.88 | 2,050.6 | 5,739.3 | -30.4% |
+| 16,384 | 4,182.83 | 3,917.0 | 5,420.3 | -22.8% |
+| 32,768 | 4,202.68 | 7,796.9 | 5,612.5 | -25.1% |
+| 65,536 | 3,974.04 | 16,491.0 | 5,175.6 | -23.2% |
+| 131,072 | 3,471.91 | 37,752.2 | 5,057.1 | -31.3% |
+| 262,144 | 2,744.15 | 95,528.3 | 4,852.5 | -43.4% |
 
-64K, 128K, and 256K complete with `MAX_CHUNK_ROWS=32768` (2, 4, and 8 chunks). MiaAI-Lab v1.1 4K/8K/32K values are engine-side medians from the reference benchmark; 16K/64K/128K/256K are MiaAI-Lab v1.1 public sparkDash medians from the MiaAI-Lab CHANGELOG. These prefill numbers use BF16 activations, MXFP8/MXFP4 weights, and the lossless `W4A16` routed MoE required by the `M ≥ 8` quality gate; they are below MiaAI-Lab v1.1's `W4A4` prefill targets at every size. The deterministic MoE scatter and top-k selection required for bit-reproducible hot/cold KV parity add overhead at long context. The speed trade-off is deliberate: the precision-matched path passes the cross-engine KL gate and the RC precision matrix, while the faster `W4A4`/`W4A8` paths did not.
+64K, 128K, and 256K complete with `MAX_CHUNK_ROWS=32768` (2, 4, and 8 chunks). MiaAI-Lab v1.1 4K/8K/32K values are engine-side medians from the reference benchmark; 16K/64K/128K/256K are MiaAI-Lab v1.1 public sparkDash medians from the MiaAI-Lab CHANGELOG. These prefill numbers use BF16 activations, MXFP8/MXFP4 weights, and the precision-matched (`PRECISION_MATCHED`, zero extra quantization) `W4A16` routed MoE required by the `M ≥ 8` quality gate; they are below MiaAI-Lab v1.1's `W4A4` prefill targets at every size. The deterministic MoE scatter and top-k selection required for bit-reproducible hot/cold KV parity add overhead at long context. The speed trade-off is deliberate: the precision-matched path passes the cross-engine KL gate and the RC precision matrix, while the faster `W4A4`/`W4A8` paths did not.
 
 ### Comparison vs MiaAI-Lab/NemoChonk-Engine v1.1 (decode)
 
-MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, thinking on, 512K context): **76.4 / 127.4 / 204.8 / 307.3 tok/s** at concurrency 1/2/4/8. Our in-process greedy MTP=3 numbers are **107.27 / 146.16 / 175.65 / 348.50 tok/s** at batch 1/2/4/8. Batches 1, 2, and 8 beat Mia's targets; batch 4 is 14.2% below Mia's c4 target. The comparison is not apples-to-apples on sampling vs greedy; the in-process MTP numbers are the head-to-head MTP scaling measurement. Quality was prioritized over speed here.
+MiaAI-Lab v1.1's published sparkDash decode targets are sampling (`T=1.0`, thinking on, 512K context): **76.4 / 127.4 / 204.8 / 307.3 tok/s** at concurrency 1/2/4/8. Our in-process greedy MTP=3 numbers are **106.32 / 146.01 / 175.68 / 348.48 tok/s** at batch 1/2/4/8. Batches 1, 2, and 8 beat Mia's targets; batch 4 is 14.2% below Mia's c4 target. The comparison is not apples-to-apples on sampling vs greedy; the in-process MTP numbers are the head-to-head MTP scaling measurement. Quality was prioritized over speed here.
 
 ### Cold boot and SLOT_COW prefix cache
 
 `recipe_testkit cold-warm` verdict: **PASS**.
 
-- Cold boot: **31.058 s** from process start to `/health` 200 (trunk + MTP weights; the BF16 weight copies add load time).
-- Cold request: 3,147 prompt tokens, cached 0, TTFT **0.9532 s**, prefill **3,301.42 tok/s**, decode **31.04 tok/s**.
-- Warm request: 3,147 cached tokens reused via `SLOT_COW`, TTFT **0.2458 s**, decode **31.06 tok/s**, **3.878× TTFT speedup**.
+- Cold boot: **37.074 s** from process start to `/health` 200 (trunk + MTP weights; the BF16 weight copies add load time).
+- Cold request: 3,135 prompt tokens, cached 0, TTFT **0.9499 s**, prefill **3,300.46 tok/s**, decode **30.38 tok/s**.
+- Warm request: 3,135 cached tokens reused via `SLOT_COW`, TTFT **0.2440 s**, decode **30.08 tok/s**, **3.893× TTFT speedup**.
 
 Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 
@@ -75,10 +75,11 @@ Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 | Cross-engine KL vs Mia Track A, MTP verify (256 positions, full-prefix) | mean KL **0.003042**, p99 **0.017508**, top-1 **98.047%** — **PASS** |
 | Cross-engine KL vs Mia Track A, MTP verify (256 positions, chunked-prefix) | mean KL **0.002443**, p99 **0.016833**, top-1 **98.828%** — **PASS** |
 | `subframe kl-eval` (decode16, 256 tokens, top-64) | `mean_kl: 0.0`, `peak_kl: 0.0`, `top1_match_rate: 1.0`, `missing_support_count: 0`, **0 NaNs** |
+| RC release matrix (`kl-eval --release-matrix`) | **`PRECISION_MATCHED`** (zero extra quantization), 10/10 regimes; `bit_identical_logits: false`; greedy top-1 **98.05%** (5/256 tie-break diffs) |
 
 ### Release-candidate gate (`scripts/rc-gate.sh`)
 
-`scripts/rc-gate.sh` runs the official SubFrame RC gate end-to-end against this checkout (no hardcoded private paths or hostnames; all defaults are relative to the checkout and overridable by flags or environment variables). Receipts are in `receipts/release-v2-lossless/`.
+`scripts/rc-gate.sh` runs the official SubFrame RC gate end-to-end against this checkout (no hardcoded private paths or hostnames; all defaults are relative to the checkout and overridable by flags or environment variables). Runner revision: `scripts/rc-gate.sh` requires `jayleaton/subframe` with PR #71 + PR #72 merged (combined commit `5348d367829d2540d5a0421d50228bfb772c5772`); standard build/serve in `setup.sh` remains pinned to `bacc93dee20f7613695ee3f79427a5ff0659ab1f`. Receipts are in `receipts/release-v2-lossless/`, and `receipts/release-v2-lossless/MANIFEST.json` binds the code commit SHA, binary SHA256, SubFrame runner commit, and SHA256 of every receipt file.
 
 | RC gate step | Result |
 |---|---|
@@ -87,16 +88,20 @@ Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 | `subframe bench-decode --verify-kl-receipt` | **PASS**, `quality_join_verified: true` |
 | `recipe_testkit publish-check --history` | **PASS** |
 
-RC gate cold-warm check: cold TTFT 0.9791 s, warm TTFT 0.2667 s, speedup 3.671×, warm cached 3,144 tokens, warm decode 44.12 tok/s.
+RC gate cold-warm check: cold TTFT 0.9817 s, warm TTFT 0.2681 s, speedup 3.662×, warm cached 3,144 tokens, warm decode 47.47 tok/s.
+
+All 10 RC regimes report `bit_identical_logits: false`; greedy top-1 matches **98.05%** (5/256 tie-break divergences vs Mia Track A) from BF16/FP32 MMA accumulation order. The SubFrame taxonomy verdict is **`PRECISION_MATCHED` (zero extra quantization)**, not bit-identical `LOSSLESS`. Fast-verify (`M > 16`) and long-context quality beyond the 272-token RC matrix were not independently KL-scored against Mia.
 
 ## Precision & Quality Honesty
 
-- **Weight and activation precision:** Routed MoE weights are original MXFP4; dense/shared/trunk/LM-head weights are quantized to MXFP8 on load (same effective precision as Mia Track A). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared/trunk/LM-head activations are BF16 (matching Mia Track A's BF16 activations); the MXFP8-quantized weights are stored as BF16 copies for the BF16 cuBLASLt GEMMs, preserving the same MXFP8 weight precision. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use BF16 activations and `W4A16` MoE. The `M < 8` decode path uses BF16 activations and `W4A16` MoE.
-- **Why not `W4A8` or `W4A4`:** `W4A4` failed the `M ≥ 8` gate badly (mean KL 1.4237, top-1 54.69%). `W4A8` (FP8 activations × FP4 weights, `mxf8f6f4` MMA) was faster but failed the gate (mean KL 0.01202, p99 0.0753, top-1 93.75%); the hybrid BF16 w1 + `W4A8` w2 variant also failed p99 (0.0562). `W4A16` is the precision-matched path that passes every gate.
-- **Speed trade-off:** BF16 activations with `W4A16` BF16 MMA are slower than MiaAI-Lab v1.1's MXFP8-activation/`W4A4` prefill path; prefill is 23.1–44.0% below Mia's published numbers, and MTP batch 4 is 14.2% below Mia's c4 target (batches 1, 2, and 8 beat Mia). Deterministic MoE scatter and top-k selection add overhead at long context. This is the deliberate cost of not compromising on precision or determinism.
-- **MTP=3 + PCA-256 shortlist:** lossless relative to the core's own full 262K LM head (`8/8` exact greedy parity plain vs MTP=3).
+- **Weight and activation precision:** Routed MoE weights are original MXFP4; dense/shared/trunk/LM-head weights are quantized to MXFP8 on load (same effective precision as Mia Track A). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared/trunk/LM-head activations are BF16 (matching Mia Track A's BF16 activations); the MXFP8-quantized weights are stored as BF16 copies for the BF16 cuBLASLt GEMMs, preserving the same MXFP8 weight precision. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use BF16 activations and `W4A16` MoE. The `M < 8` decode path uses BF16 activations and `W4A16` MoE. KV cache storage is scaled FP8 E4M3 in both Mia Track A and SubFrame (matching `precision-matrix.json`); recurrent state remains BF16.
+- **Why not `W4A8` or `W4A4`:** `W4A4` failed the `M ≥ 8` gate badly (mean KL 1.4237, top-1 54.69%). `W4A8` (FP8 activations × FP4 weights, `mxf8f6f4` MMA) was faster but failed the gate (mean KL 0.01202, p99 0.0753, top-1 93.75%); the hybrid BF16 w1 + `W4A8` w2 variant also failed p99 (0.0562). `W4A16` is the `PRECISION_MATCHED` path that passes every gate.
+- **Speed trade-off:** BF16 activations with `W4A16` BF16 MMA are slower than MiaAI-Lab v1.1's MXFP8-activation/`W4A4` prefill path; prefill is 22.8–43.4% below Mia's published numbers, and MTP batch 4 is 14.2% below Mia's c4 target (batches 1, 2, and 8 beat Mia). Deterministic MoE scatter and top-k selection add overhead at long context. This is the deliberate cost of not compromising on precision or determinism.
+- **MTP=3 + PCA-256 shortlist:** exact greedy parity relative to the core's own full 262K LM head (`8/8` exact greedy parity plain vs MTP=3).
+- **`PRECISION_MATCHED`, not bit-identical `LOSSLESS`:** every dispatch regime uses zero extra quantization vs Mia Track A (BF16 activations, MXFP8/MXFP4 weights, FP32 accumulation), but BF16/FP32 MMA accumulation order produces 5/256 greedy tie-break divergences (`top-1 = 98.05%`, `mean_kl = 0.00277`). The SubFrame taxonomy verdict is `PRECISION_MATCHED`.
+- **Coverage limits:** fast-verify (`M > 16`) and long-context quality beyond the 272-token RC matrix were not independently KL-scored against Mia Track A; the RC matrix covers the 272-token real-text sequence across decode, prefill, boundary, batched decode, verify, and MTP regimes.
 - **`subframe kl-eval` (`0.0`):** self-consistency determinism (`core` vs `core`), not a cross-engine accuracy measurement.
-- **Real cross-engine KL divergence vs Mia Track A:** measured across every dispatch regime on a 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v2-lossless/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded).
+- **Real cross-engine KL divergence vs Mia Track A:** measured across every dispatch regime on a 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v2-lossless/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded and receipt SHA256s bound in `receipts/release-v2-lossless/MANIFEST.json`).
 
 | Regime | mean KL | p95 KL | p99 KL | peak KL | top-1 match | tokens compared |
 |---|---:|---:|---:|---:|---:|---:|
@@ -137,7 +142,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 - **Vocabulary 262,144; hidden 3,072; max context 1,048,576** (core KV allocation follows requested `max_seq_len`).
 - **Weights:** MXFP8 (block-32 UE8M0) for GDP/SMQA/dense/shared/LM-head projections; MXFP4 (block-32 UE8M0) for routed experts; BF16 for norms, gates, latent projections, conv weights, and embeddings.
 - **MTP=3 in-model draft head** with PCA-256 LM-head shortlist, exact greedy verify/accept/rollback/catch-up, and `SLOT_COW` full-prefix slot cloning.
-- **Dual-path kernel dispatch:** prefill uses the fast path (GDP Householder algebraic expansion, `attn_tc.cu` Q/P swizzle, coalesced `dsa_score_tc`, BF16 activations with BF16-stored MXFP8 weights via cuBLASLt, TC BF16 attention, and the `W4A16` routed MoE kernel with BM=96, BN=128, KSTAGE=64, BF16 MMA, FP32 reduce). Decode/verify use the slow BF16-activation `W4A16` path for `M <= 16` and the fast path for `M > 16`; `slot_commit_batch` replay chooses fast or slow from the total verify rows so verify state stays lossless.
+- **Dual-path kernel dispatch:** prefill uses the fast path (GDP Householder algebraic expansion, `attn_tc.cu` Q/P swizzle, coalesced `dsa_score_tc`, BF16 activations with BF16-stored MXFP8 weights via cuBLASLt, TC BF16 attention, and the `W4A16` routed MoE kernel with BM=96, BN=128, KSTAGE=64, BF16 MMA, FP32 reduce). Decode/verify use the slow BF16-activation `W4A16` path for `M <= 16` and the fast path for `M > 16`; `slot_commit_batch` replay chooses fast or slow from the total verify rows so verify state stays precision-matched.
 - **Long context:** `MAX_CHUNK_ROWS=32768`, `MAX_ROWS=33024`, 64K/128K/256K prefill verified.
 - **Branchless `float_to_ue8m0_ceil`** in `common.cuh`.
 
@@ -145,7 +150,7 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 
 - `src/core.zig` — SubFrame ABI vtable, slot lifecycle, step orchestration, KV/recurrent state, MTP draft/verify/rollback/catch-up, SLOT_COW.
 - `src/weights.zig`, `src/safetensors.zig` — streaming safetensors loader and on-GPU MXFP8 quantization.
-- `src/kernels/*.cu` — custom CUDA kernels for MXFP8/MXFP4 GEMV/GEMM, norms/wide residual, GDP conv/Householder recurrence, DSA indexer + FP8 sparse MQA, grouped MoE, LM head argmax/top-K/LSE, and MTP (with Apache-2.0 attribution in `NOTICE` for referenced helper patterns).
+- `src/kernels/*.cu` — custom CUDA kernels for MXFP8/MXFP4 GEMV/GEMM, norms/wide residual, GDP conv/Householder recurrence, DSA indexer + FP8 sparse MQA, grouped MoE, LM head argmax/top-K/LSE, and MTP (with Apache-2.0 attribution in `NOTICE` and file headers for adapted low-level quantization/scaling helpers).
 - `src/kernels/*_decode.cu` — decode/MTP-verify variants of the prefill kernels (attn_tc, gdp_fast, moe_mma) dispatched by row count.
 - `src/config.zig` — model geometry and hybrid block pattern.
 - `include/subframe_core.h` — SubFrame C11 ABI header.
@@ -155,13 +160,13 @@ MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview ./fetch.sh
 - `scripts/` — tokenizer, PCA sidecar, and receipt helpers.
 - `tests/` — plain and MTP=3 greedy parity tests.
 - `receipts/release-v1/` — verified receipts for the previous release.
-- `receipts/release-v2-lossless/` — verified receipts for this lossless release, including the RC gate receipts (`kl_rc_receipt.json`, `gate_rc.json`, `bench_decode_rc.json`, `mia_ref_logits.json`, `gates/hashes.json`, `tokens.json`, `tokens.txt`) and the cross-engine KL receipt.
+- `receipts/release-v2-lossless/` — verified receipts for this precision-matched release, including the RC gate receipts (`kl_rc_receipt.json`, `gate_rc.json`, `bench_decode_rc.json`, `mia_ref_logits.json`, `gates/hashes.json`, `tokens.json`, `tokens.txt`), `MANIFEST.json`, and the cross-engine KL receipt.
 
 ## Credits & Acknowledgments
 
 This build stands on the work of others, and their contributions are gratefully acknowledged:
 
-- **MiaAI-Lab ([@MiaAI_lab](https://x.com/MiaAI_lab))** — for [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) and [mia-ai.net/models/NemoChonk-Nano](https://mia-ai.net/models/NemoChonk-Nano). MiaAI-Lab inspired this build, pioneered NemoChonk-Nano on DGX Spark, documented the model architecture and the PCA-256 LM-head shortlist approach, and set the v1.1 benchmark target we measured against. The Zig SubFrame core and custom CUDA kernels in this repository are original implementations; low-level quantization/attention helper patterns and the PCA-256 LM-head shortlist concept are attributed to MiaAI-Lab under Apache-2.0 (see `NOTICE`).
+- **MiaAI-Lab ([@MiaAI_lab](https://x.com/MiaAI_lab))** — for [MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine) and [mia-ai.net/models/NemoChonk-Nano](https://mia-ai.net/models/NemoChonk-Nano). MiaAI-Lab inspired this build, pioneered NemoChonk-Nano on DGX Spark, documented the model architecture and the PCA-256 LM-head shortlist approach, and set the v1.1 benchmark target we measured against. The Zig SubFrame core and custom CUDA kernels are an original SubFrame-native implementation; small low-level CUDA quantization/scaling helpers and the PCA-256 LM-head shortlist concept are adapted from MiaAI-Lab/NemoChonk-Engine under Apache-2.0, attributed in `NOTICE` and file headers.
 - **Mistral AI** — for the model checkpoint [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
 - **SubFrame** — [https://github.com/jayleaton/subframe](https://github.com/jayleaton/subframe) and [https://subframe.sh](https://subframe.sh), for the C11 Model Core ABI, Rust serving shell, BetterBench, and testkit.
 
