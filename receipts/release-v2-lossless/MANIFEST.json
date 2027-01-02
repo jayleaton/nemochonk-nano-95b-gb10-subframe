@@ -27,6 +27,7 @@
     "gates/hashes.json": "381352701f301c2fc4635d57c570ed85b878fbeb0145e93eac0fd485d1e4a294",
     "greedy-parity.txt": "41489f78ed524c420761ce23d39c3ec38eb0345e761172679633ffaac9bf8d76",
     "kl_rc_receipt.json": "a4935370fc936317e6fc9cbb9747e6ad32b4555b5c6a1bf48c2368cb707fc5b1",
+    "long-context-kl-vs-mia-track-a.json": "8e7d3bb4558ef0d280422c8c98bbba20acd416a8829fb1ff7df73b6e7aecaa9f",
     "mia_ref_logits.json": "a58302af4ab6e59506c8d4dcc3723db11e0f3fd92a620a268c055d103a20050d",
     "mtp-parity.txt": "79eadbd508267aee8b4ea952bf02510eb92aa011b9f571fe550e7d86e672b4a5",
     "precision-matrix.json": "d84ff0ad58e7cb97b7eaf2f6be359bcf8d202756d75cc56a0e3d50dc33e6f002",
