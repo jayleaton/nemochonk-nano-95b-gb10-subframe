@@ -72,10 +72,10 @@ Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 | Cross-engine KL vs Mia Track A, `M < 8` decode | mean KL **0.002658** (< 0.01), top-1 **96.875%** (≥ 96%) — **PASS** |
 | Cross-engine KL vs Mia Track A, `M ≥ 8` prefill | mean KL **0.003327** (< 0.01), p99 **0.028830** (< 0.05), top-1 **97.656%** (≥ 96%) — **PASS** |
 | Cross-engine KL vs Mia Track A, boundary M=7/8/9 | all pass (mean KL ≤ 0.000971, p99 ≤ 0.002956, top-1 100%) — **PASS** |
-| Cross-engine KL vs Mia Track A, MTP verify (256 positions, full-prefix) | mean KL **0.003042**, p99 **0.017508**, top-1 **98.047%** — **PASS** |
-| Cross-engine KL vs Mia Track A, MTP verify (256 positions, chunked-prefix) | mean KL **0.002443**, p99 **0.016833**, top-1 **98.828%** — **PASS** |
+| Cross-engine KL vs Mia Track A, MTP verify (256 positions, full-prefix, c=8, M=32 fast verify) | mean KL **0.003042**, p99 **0.017508**, top-1 **98.047%** — **PASS** |
+| Cross-engine KL vs Mia Track A, MTP verify (256 positions, chunked-prefix, c=8, M=32 fast verify) | mean KL **0.002443**, p99 **0.016833**, top-1 **98.828%** — **PASS** |
 | `subframe kl-eval` (decode16, 256 tokens, top-64) | `mean_kl: 0.0`, `peak_kl: 0.0`, `top1_match_rate: 1.0`, `missing_support_count: 0`, **0 NaNs** |
-| RC release matrix (`kl-eval --release-matrix`) | **`PRECISION_MATCHED`** (zero extra quantization), 10/10 regimes; `bit_identical_logits: false`; greedy top-1 **98.05%** (5/256 tie-break diffs) |
+| RC release matrix (`kl-eval --release-matrix`) | **`PRECISION_MATCHED`** (zero extra quantization), 10/10 regimes; `bit_identical_logits: false`; greedy top-1 **98.05%** (5/256 greedy argmax differences) |
 
 ### Release-candidate gate (`scripts/rc-gate.sh`)
 
@@ -88,20 +88,20 @@ Receipt: `receipts/release-v2-lossless/cold-warm.json`.
 | `subframe bench-decode --verify-kl-receipt` | **PASS**, `quality_join_verified: true` |
 | `recipe_testkit publish-check --history` | **PASS** |
 
-RC gate cold-warm check: cold TTFT 0.9817 s, warm TTFT 0.2681 s, speedup 3.662×, warm cached 3,144 tokens, warm decode 47.47 tok/s.
+RC gate cold-warm check: cold TTFT 0.9882 s, warm TTFT 0.2837 s, speedup 3.483×, warm cached 3,144 tokens, warm decode 47.19 tok/s.
 
-All 10 RC regimes report `bit_identical_logits: false`; greedy top-1 matches **98.05%** (5/256 tie-break divergences vs Mia Track A) from BF16/FP32 MMA accumulation order. The SubFrame taxonomy verdict is **`PRECISION_MATCHED` (zero extra quantization)**, not bit-identical `LOSSLESS`. Fast-verify (`M > 16`) and long-context quality beyond the 272-token RC matrix were not independently KL-scored against Mia.
+All 10 RC regimes report `bit_identical_logits: false`; greedy top-1 matches **98.05%** (5/256 greedy argmax differences vs Mia Track A; `mean_kl = 0.00277`, `p99 = 0.02479`). The SubFrame taxonomy verdict is **`PRECISION_MATCHED` (zero extra quantization)**, not bit-identical `LOSSLESS`.
 
 ## Precision & Quality Honesty
 
-- **Weight and activation precision:** Routed MoE weights are original MXFP4; dense/shared/trunk/LM-head weights are quantized to MXFP8 on load (same effective precision as Mia Track A). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared/trunk/LM-head activations are BF16 (matching Mia Track A's BF16 activations); the MXFP8-quantized weights are stored as BF16 copies for the BF16 cuBLASLt GEMMs, preserving the same MXFP8 weight precision. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use BF16 activations and `W4A16` MoE. The `M < 8` decode path uses BF16 activations and `W4A16` MoE. KV cache storage is scaled FP8 E4M3 in both Mia Track A and SubFrame (matching `precision-matrix.json`); recurrent state remains BF16.
+- **Weight and activation precision:** Routed MoE weights are original MXFP4; dense/shared/trunk/LM-head weights are quantized to MXFP8 on load (same effective precision as Mia Track A). For `M ≥ 8` (prefill, batched decode, and MTP verify), routed MoE uses `W4A16`: BF16 activations × MXFP4 weights dequantized to BF16 in shared memory, BF16 MMA (`mma.sync.aligned.m16n8k16`), FP32 `assign_out`, and FP32 `reduce_topk` before BF16 conversion. Dense/shared/trunk/LM-head activations are BF16 (matching Mia Track A's BF16 activations); the MXFP8-quantized weights are stored as BF16 copies for the BF16 cuBLASLt GEMMs, preserving the same MXFP8 weight precision. The MTP layer's routed MoE and the `slot_commit_batch` replay path also use BF16 activations and `W4A16` MoE. The `M < 8` decode path uses BF16 activations and `W4A16` MoE. KV cache storage is scaled FP8 E4M3 in both Mia Track A and SubFrame; conv1d state is BF16 and SSM state is FP32 in both engines (matching `precision-matrix.json`).
 - **Why not `W4A8` or `W4A4`:** `W4A4` failed the `M ≥ 8` gate badly (mean KL 1.4237, top-1 54.69%). `W4A8` (FP8 activations × FP4 weights, `mxf8f6f4` MMA) was faster but failed the gate (mean KL 0.01202, p99 0.0753, top-1 93.75%); the hybrid BF16 w1 + `W4A8` w2 variant also failed p99 (0.0562). `W4A16` is the `PRECISION_MATCHED` path that passes every gate.
 - **Speed trade-off:** BF16 activations with `W4A16` BF16 MMA are slower than MiaAI-Lab v1.1's MXFP8-activation/`W4A4` prefill path; prefill is 22.8–43.4% below Mia's published numbers, and MTP batch 4 is 14.2% below Mia's c4 target (batches 1, 2, and 8 beat Mia). Deterministic MoE scatter and top-k selection add overhead at long context. This is the deliberate cost of not compromising on precision or determinism.
 - **MTP=3 + PCA-256 shortlist:** exact greedy parity relative to the core's own full 262K LM head (`8/8` exact greedy parity plain vs MTP=3).
-- **`PRECISION_MATCHED`, not bit-identical `LOSSLESS`:** every dispatch regime uses zero extra quantization vs Mia Track A (BF16 activations, MXFP8/MXFP4 weights, FP32 accumulation), but BF16/FP32 MMA accumulation order produces 5/256 greedy tie-break divergences (`top-1 = 98.05%`, `mean_kl = 0.00277`). The SubFrame taxonomy verdict is `PRECISION_MATCHED`.
-- **Coverage limits:** fast-verify (`M > 16`) and long-context quality beyond the 272-token RC matrix were not independently KL-scored against Mia Track A; the RC matrix covers the 272-token real-text sequence across decode, prefill, boundary, batched decode, verify, and MTP regimes.
+- **`PRECISION_MATCHED`, not bit-identical `LOSSLESS`:** every dispatch regime uses zero extra quantization vs Mia Track A (BF16 activations, MXFP8/MXFP4 weights, FP32 accumulation). Measured result: `bit_identical_logits: false`, 5/256 greedy argmax differences (`top-1 = 98.05%`, `mean_kl = 0.00277`, `p99 = 0.02479`); the SubFrame taxonomy verdict is `PRECISION_MATCHED`.
+- **Coverage:** independently KL-scored against Mia Track A on the 272-token real-text corpus: `M=1` decode, boundary `M=7/8/9`, `M=256` prefill, batched decode `c=2/4/8`, `verify`, `M=32` 8-slot × 4-row verify (`c=8` chunked-prefix and full-prefix regimes, exercising the `M > 16` fast-verify dispatch path), and `mtp`. Long-context (`> 272` tokens) is covered by the SubFrame serving gates (`long_context` 8192, `cold_warm`, `coding_acceptance`) rather than cross-engine KL.
 - **`subframe kl-eval` (`0.0`):** self-consistency determinism (`core` vs `core`), not a cross-engine accuracy measurement.
-- **Real cross-engine KL divergence vs Mia Track A:** measured across every dispatch regime on a 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v2-lossless/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded and receipt SHA256s bound in `receipts/release-v2-lossless/MANIFEST.json`).
+- **Real cross-engine KL divergence vs Mia Track A:** measured on the 256-position real-text evaluation (top-64 logits, direction `KL(P_mia_trackA || P_subframe)`, same fail-closed float64 `topk_truncated_kl_approx` estimator as `subframe kl-eval`, 0 NaNs; receipt: `receipts/release-v2-lossless/cross-engine-kl-vs-mia-track-a.json`, with candidate binary SHA256 and commit SHA recorded and receipt SHA256s bound in `receipts/release-v2-lossless/MANIFEST.json`).
 
 | Regime | mean KL | p95 KL | p99 KL | peak KL | top-1 match | tokens compared |
 |---|---:|---:|---:|---:|---:|---:|
@@ -110,11 +110,11 @@ All 10 RC regimes report `bit_identical_logits: false`; greedy top-1 matches **9
 | Boundary `M=8` (slow path) | 0.000971 | 0.002956 | 0.002956 | 0.002956 | 100% (8/8) | 8 |
 | Boundary `M=9` (slow path) | 0.000876 | 0.002956 | 0.002956 | 0.002956 | 100% (9/9) | 9 |
 | `M=256` prefill (`W4A16`, BF16 activations) | 0.003327 | 0.01247 | 0.02883 | 0.03557 | 97.656% (250/256) | 256 |
-| MTP verify 256, full-prefix (`W4A16`) | 0.003042 | 0.01276 | 0.01751 | 0.04643 | 98.047% (251/256) | 256 |
-| MTP verify 256, chunked-prefix (`W4A16`) | 0.002443 | 0.01025 | 0.01683 | 0.03207 | 98.828% (253/256) | 256 |
-| MTP verify `c=2` (8-row single step) | 0.000971 | 0.002956 | 0.002956 | 0.002956 | 100% (8/8) | 8 |
+| MTP verify 256, full-prefix (c=8, M=32 fast verify) | 0.003042 | 0.01276 | 0.01751 | 0.04643 | 98.047% (251/256) | 256 |
+| MTP verify 256, chunked-prefix (c=8, M=32 fast verify) | 0.002443 | 0.01025 | 0.01683 | 0.03207 | 98.828% (253/256) | 256 |
+| MTP verify `c=2` (M=8 slow verify, 8-row single step) | 0.000971 | 0.002956 | 0.002956 | 0.002956 | 100% (8/8) | 8 |
 
-The `M ≥ 8` rows measure the shipped prefill/batched path (BF16 activations, MXFP8 dense/shared weights, and `W4A16` routed MoE) against Mia Track A's BF16-activation prefill; they are the real measured cost of that path, not a self-consistency check. All 256-position regimes pass the quality gate; the 8-row `c=2` single-step sample also passes.
+The `M ≥ 8` rows measure the shipped prefill/batched path (BF16 activations, MXFP8 dense/shared weights, and `W4A16` routed MoE) against Mia Track A's BF16-activation prefill; they are the real measured cost of that path, not a self-consistency check. All 256-position regimes pass the quality gate; the 8-row `c=2` single-step sample also passes. The full-prefix and chunked-prefix MTP verify rows use `c=8` slots × 4 rows = `M=32` rows per verify step (`> SMALL_M_VERIFY_MAX=16`), exercising the fast-verify dispatch path; `c=2` uses `M=8` rows (`<= 16`), exercising the slow path.
 
 ## Quick Start (3 Commands)
 

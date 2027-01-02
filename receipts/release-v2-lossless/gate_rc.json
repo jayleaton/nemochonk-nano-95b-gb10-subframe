@@ -10,7 +10,7 @@
     "gpu_count": 1,
     "card_topology": "single"
   },
-  "written": "2027-01-02T00:01:40Z",
+  "written": "2027-01-02T00:51:22Z",
   "mock": false,
   "release_candidate": true,
   "results": [
@@ -19,15 +19,15 @@
       "passed": true,
       "line": "6/6 equal; red with every seed moved",
       "skipped": false,
-      "seconds": 7.117895195027813,
+      "seconds": 7.075951433973387,
       "metrics": {}
     },
     {
       "gate": "cache_parity",
       "passed": true,
-      "line": "resumed == fresh (345cb31617a0, cached 219 tokens)",
+      "line": "resumed == fresh (345cb31617a0, cached 217 tokens)",
       "skipped": false,
-      "seconds": 2.0097420141100883,
+      "seconds": 1.8654929529875517,
       "metrics": {}
     },
     {
@@ -35,7 +35,7 @@
       "passed": true,
       "line": "8192 (f262ac234f62)",
       "skipped": false,
-      "seconds": 3.202972101047635,
+      "seconds": 3.340145830065012,
       "metrics": {}
     },
     {
@@ -43,7 +43,7 @@
       "passed": true,
       "line": "16 copies of fibonacci-raw (up to 16 open at once); one output per mode",
       "skipped": false,
-      "seconds": 4.367818644968793,
+      "seconds": 4.266389076132327,
       "metrics": {}
     },
     {
@@ -51,7 +51,7 @@
       "passed": true,
       "line": "3/3 probes",
       "skipped": false,
-      "seconds": 5.173418183811009,
+      "seconds": 5.360114521114156,
       "metrics": {}
     },
     {
@@ -59,7 +59,7 @@
       "passed": true,
       "line": "181/200 right (0.905, bar 0.7)",
       "skipped": false,
-      "seconds": 381.2069135638885,
+      "seconds": 689.4182956120931,
       "metrics": {
         "right": 181,
         "total": 200
@@ -70,7 +70,7 @@
       "passed": true,
       "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
       "skipped": false,
-      "seconds": 24.301969859050587,
+      "seconds": 62.95161514915526,
       "metrics": {
         "right": 17,
         "fabricated": 0,
@@ -84,7 +84,7 @@
       "passed": true,
       "line": "8/8 chains",
       "skipped": false,
-      "seconds": 49.73624666407704,
+      "seconds": 70.18484198488295,
       "metrics": {
         "passed": 8,
         "chains": 8
@@ -95,7 +95,7 @@
       "passed": true,
       "line": "3/3 checks",
       "skipped": false,
-      "seconds": 88.2130680619739,
+      "seconds": 88.43271816708148,
       "metrics": {
         "passed": 3,
         "total": 3
@@ -104,28 +104,28 @@
     {
       "gate": "image_prefix_cache",
       "passed": true,
-      "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=4858 (3.56s)",
+      "line": "mode=text_only_fail_closed, img_cached=None, post_text_cached=4854 (3.74s)",
       "skipped": false,
-      "seconds": 3.5592062000650913,
+      "seconds": 3.7405984490178525,
       "metrics": {
         "mode": "text_only_fail_closed",
         "vision_supported": false,
         "img_cached_tokens": null,
-        "post_text_cached_tokens": 4858
+        "post_text_cached_tokens": 4854
       }
     },
     {
       "gate": "cold_warm",
       "passed": true,
-      "line": "cold_ttft=0.9817s warm_ttft=0.2681s speedup=3.662x warm_cached=3144 warm_decode=47.47 tok/s",
+      "line": "cold_ttft=0.9882s warm_ttft=0.2837s speedup=3.483x warm_cached=3144 warm_decode=47.19 tok/s",
       "skipped": false,
-      "seconds": 3.4298179380130023,
+      "seconds": 3.4426140531431884,
       "metrics": {
-        "cold_ttft_s": 0.9817,
-        "warm_ttft_s": 0.2681,
-        "ttft_speedup_x": 3.662,
+        "cold_ttft_s": 0.9882,
+        "warm_ttft_s": 0.2837,
+        "ttft_speedup_x": 3.483,
         "warm_cached_tokens": 3144,
-        "warm_decode_tps": 47.47
+        "warm_decode_tps": 47.19
       }
     },
     {
@@ -133,7 +133,7 @@
       "passed": true,
       "line": "4/4 gates",
       "skipped": false,
-      "seconds": 36.04545146902092,
+      "seconds": 36.30087280413136,
       "metrics": {
         "passed": 4,
         "total": 4
@@ -144,7 +144,7 @@
       "passed": true,
       "line": "verdict=PRECISION_MATCHED, mean_kl=0.00277 (<= 0.05000), peak_kl=0.03291 (<= 0.50000), tokens=2560",
       "skipped": false,
-      "seconds": 0.0007857200689613819,
+      "seconds": 0.0010823640041053295,
       "metrics": {
         "verdict": "PRECISION_MATCHED",
         "release_candidate": true,
@@ -258,7 +258,7 @@
   "kl_verdict": "PRECISION_MATCHED",
   "binding": {
     "binary_sha256": "551cfa0db661679e5f026a4c8d0be8c255789e27c937f7204f234b55fd260eba",
-    "precision_matrix_sha256": "cdb52d093847d71846da8171283dc647e2acd98ac8f4c56e49f3b9b52882f063",
+    "precision_matrix_sha256": "d84ff0ad58e7cb97b7eaf2f6be359bcf8d202756d75cc56a0e3d50dc33e6f002",
     "precision_matrix": [
       {
         "op": "dense_shared_trunk_weights",
@@ -315,13 +315,17 @@
       {
         "op": "kv_cache_and_recurrent_state",
         "regime": "*",
-        "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
-        "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+        "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
+        "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
         "reference_kv": "FP8 E4M3 (scaled)",
         "candidate_kv": "FP8 E4M3 (scaled)",
         "reference_accumulation": "FP32",
         "candidate_accumulation": "FP32",
-        "verdict": "PRECISION_MATCHED"
+        "verdict": "PRECISION_MATCHED",
+        "reference_conv1d_state": "BF16",
+        "candidate_conv1d_state": "BF16",
+        "reference_ssm_state": "FP32",
+        "candidate_ssm_state": "FP32"
       }
     ]
   }

@@ -445,12 +445,16 @@
     },
     {
       "candidate_accumulation": "FP32",
+      "candidate_conv1d_state": "BF16",
       "candidate_kv": "FP8 E4M3 (scaled)",
-      "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+      "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
+      "candidate_ssm_state": "FP32",
       "op": "kv_cache_and_recurrent_state",
       "reference_accumulation": "FP32",
+      "reference_conv1d_state": "BF16",
       "reference_kv": "FP8 E4M3 (scaled)",
-      "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+      "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
+      "reference_ssm_state": "FP32",
       "regime": "*",
       "verdict": "PRECISION_MATCHED"
     }
@@ -1182,7 +1186,7 @@
   "top_k": 64,
   "binding": {
     "binary_sha256": "551cfa0db661679e5f026a4c8d0be8c255789e27c937f7204f234b55fd260eba",
-    "precision_matrix_sha256": "cdb52d093847d71846da8171283dc647e2acd98ac8f4c56e49f3b9b52882f063",
+    "precision_matrix_sha256": "d84ff0ad58e7cb97b7eaf2f6be359bcf8d202756d75cc56a0e3d50dc33e6f002",
     "precision_matrix": [
       {
         "op": "dense_shared_trunk_weights",
@@ -1239,13 +1243,17 @@
       {
         "op": "kv_cache_and_recurrent_state",
         "regime": "*",
-        "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
-        "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+        "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
+        "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
         "reference_kv": "FP8 E4M3 (scaled)",
         "candidate_kv": "FP8 E4M3 (scaled)",
         "reference_accumulation": "FP32",
         "candidate_accumulation": "FP32",
-        "verdict": "PRECISION_MATCHED"
+        "verdict": "PRECISION_MATCHED",
+        "reference_conv1d_state": "BF16",
+        "candidate_conv1d_state": "BF16",
+        "reference_ssm_state": "FP32",
+        "candidate_ssm_state": "FP32"
       }
     ]
   }

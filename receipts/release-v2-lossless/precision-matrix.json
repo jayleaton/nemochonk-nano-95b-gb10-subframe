@@ -54,12 +54,16 @@
   {
     "op": "kv_cache_and_recurrent_state",
     "regime": "*",
-    "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
-    "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 recurrent state",
+    "reference_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
+    "candidate_precision": "FP8 E4M3 (scaled) KV cache; BF16 conv1d state; FP32 SSM state",
     "reference_kv": "FP8 E4M3 (scaled)",
     "candidate_kv": "FP8 E4M3 (scaled)",
     "reference_accumulation": "FP32",
     "candidate_accumulation": "FP32",
-    "verdict": "PRECISION_MATCHED"
+    "verdict": "PRECISION_MATCHED",
+    "reference_conv1d_state": "BF16",
+    "candidate_conv1d_state": "BF16",
+    "reference_ssm_state": "FP32",
+    "candidate_ssm_state": "FP32"
   }
 ]

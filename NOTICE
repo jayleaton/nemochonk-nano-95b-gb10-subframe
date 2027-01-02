@@ -10,10 +10,13 @@ Apache License, Version 2.0, and the PCA-256 LM-head shortlist approach.
 Attribution:
 - MiaAI-Lab/NemoChonk-Engine (Apache-2.0)
   - Referenced low-level CUDA helper patterns:
-    - src/kernels/smqa.cu
-    - src/kernels/common.cuh:quantize_fp4_e2m1
-    - src/kernels/quant.cu
-    - src/kernels/quant.cu:299-302 (matching Mia quant_gemm.cu:2242-2246)
+    - src/kernels/smqa.cu:42-67 (indexer FP8 quantization/scaling helpers)
+    - src/kernels/smqa.cu:388-396 (scaled FP8 E4M3 KV cache write)
+    - src/kernels/common.cuh:59-76 (UE8M0 scaling helpers)
+    - src/kernels/common.cuh:90-103 (quantize_fp4_e2m1)
+    - src/kernels/common.cuh:105-108 (fp8_e4m3_bits)
+    - src/kernels/quant.cu:304-307 (matching Mia quant_gemm.cu:2242-2246)
+    - src/kernels/quant.cu (other low-level quantization helpers)
   - PCA-256 LM-head shortlist approach (nc_pca256.bin)
 
 The Zig SubFrame core and custom CUDA kernels are original SubFrame-native

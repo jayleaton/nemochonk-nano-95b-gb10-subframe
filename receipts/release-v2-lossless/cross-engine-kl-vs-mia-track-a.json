@@ -40,7 +40,8 @@
       "verify_replay": "slow path for total verify rows <= 16; fast W4A16 path for > 16",
       "attention": "TC BF16 for prefill; scalar BF16 for decode/verify",
       "kv_cache": "FP8 E4M3 (scaled)",
-      "recurrent_state": "BF16"
+      "conv1d_state": "BF16",
+      "ssm_state": "FP32"
     }
   },
   "evaluation": {
@@ -315,7 +316,7 @@
     "candidate_decode": "Loaded libnemochonk_nano_subframe.so through the C11 ABI, created one slot, and ran 256 sequential SF_STEP_DECODE steps (M=1, BF16 activations, W4A16 MoE) with SF_STEP_FLAG_RETURN_TOPK and top_k=64 at positions 0..255.",
     "candidate_boundary": "Created M slots (M=7, 8, 9), prefilled each slot with its prefix, then ran one batched SF_STEP_DECODE with SF_STEP_FLAG_RETURN_TOPK and top_k=64. M=7/8/9 use the slow BF16-activation W4A16 path.",
     "candidate_prefill": "Created one slot and ran one SF_STEP_PREFILL with SF_STEP_FLAG_RETURN_TOPK | SF_STEP_FLAG_ALL_ROW_LOGITS and top_k=64 over all 256 tokens in a single M=256 pass (BF16 activations, BF16-stored MXFP8 weights, W4A16 MoE, TC BF16 attention).",
-    "candidate_mtp_verify": "Created c slots (c=8 for the 256-position chunked-prefix and full-prefix regimes; c=2 for the single 8-row verify step) and ran SF_STEP_VERIFY_REPLAY with SF_STEP_FLAG_RETURN_TOPK and top_k=64. The 256-position full-prefix regime resets each slot and prefills the full prefix before each 4-row verify step; the chunked-prefix regime advances the prefix between verify steps via slot_commit_batch. Verify and replay dispatch use the slow BF16-activation W4A16 path for total verify rows <= 16 and the fast W4A16 path for > 16. c=2 is a single 8-row verify step.",
+    "candidate_mtp_verify": "Created c slots (c=8 for the 256-position chunked-prefix and full-prefix regimes; c=2 for the single 8-row verify step) and ran SF_STEP_VERIFY_REPLAY with SF_STEP_FLAG_RETURN_TOPK and top_k=64. The 256-position full-prefix regime resets each slot and prefills the full prefix before each 4-row verify step; the chunked-prefix regime advances the prefix between verify steps via slot_commit_batch. The c=8 chunked-prefix and full-prefix regimes run 8 slots × 4 rows = M=32 rows per verify step (> SMALL_M_VERIFY_MAX=16), exercising the fast W4A16 verify dispatch path; c=2 runs M=8 rows (<= 16) on the slow BF16-activation W4A16 path.",
     "kl_estimator": "Same fail-closed float64 top-K truncated KL estimator as subframe kl-eval: topk_truncated_kl_approx, fallback policy cand_min_log_prob_minus_2, direction KL(P_mia_trackA || P_subframe), top_k=64.",
     "commands": [
       "cd kl-probe",
@@ -419,7 +420,11 @@
       "top1_matches": 251,
       "missing_support_count": 517,
       "missing_support_mean": 2.01953125,
-      "nan_count": 0
+      "nan_count": 0,
+      "dispatch_path": "fast W4A16 verify path (M=32 > 16)",
+      "observed_m": 32,
+      "slots": 8,
+      "rows_per_slot": 4
     },
     "mtp_verify_256_chunked_prefix": {
       "label": "mtp_verify_256",
@@ -435,7 +440,11 @@
       "top1_matches": 253,
       "missing_support_count": 438,
       "missing_support_mean": 1.7109375,
-      "nan_count": 0
+      "nan_count": 0,
+      "dispatch_path": "fast W4A16 verify path (M=32 > 16)",
+      "observed_m": 32,
+      "slots": 8,
+      "rows_per_slot": 4
     },
     "mtp_verify_c2": {
       "label": "mtp_verify_c2",
@@ -451,7 +460,11 @@
       "top1_matches": 8,
       "missing_support_count": 6,
       "missing_support_mean": 0.75,
-      "nan_count": 0
+      "nan_count": 0,
+      "dispatch_path": "slow BF16-activation W4A16 verify path (M=8 <= 16)",
+      "observed_m": 8,
+      "slots": 2,
+      "rows_per_slot": 4
     }
   },
   "quality_gate": {
@@ -497,7 +510,8 @@
     "Prefill uses the TC BF16 attention kernel; decode/verify uses the scalar BF16 attention kernel.",
     "0 NaNs; top-64 logits; direction KL(P_mia_trackA || P_subframe); same fail-closed float64 topk_truncated_kl_approx estimator as subframe kl-eval.",
     "subframe kl-eval (0.0) is self-consistency determinism (core vs core), not this cross-engine measurement.",
-    "Candidate binary sha256 and commit sha are recorded in candidate_engine."
+    "Candidate binary sha256 and commit sha are recorded in candidate_engine.",
+    "The c=8 chunked-prefix and full-prefix verify regimes run 8 slots × 4 rows = M=32 rows per verify step (> SMALL_M_VERIFY_MAX=16), exercising the fast-verify dispatch path; c=2 runs M=8 rows (<= 16) on the slow path."
   ],
   "taxonomy_verdict": "PRECISION_MATCHED"
 }
